@@ -35,13 +35,10 @@ impl SegmentationManager {
             });
         }
 
-        let embedding_model_path = match get_or_download_model(PyannoteModel::Embedding).await {
-            Ok(model) => Some(model.path),
-            Err(e) => {
-                warn!("embedding model unavailable at startup: {e}");
-                None
-            }
-        };
+        // LegalTime DPA v6 (Cloud Key Terms "biometrics", Local 6.5): never
+        // compute speaker embeddings (voiceprints). Transcripts are stored
+        // without a speaker id; the mic/output device still labels the side.
+        let embedding_model_path: Option<PathBuf> = None;
 
         let segmentation_model_path = match get_or_download_model(PyannoteModel::Segmentation).await
         {
@@ -100,10 +97,8 @@ impl SegmentationManager {
 
         let mut embedding_model_path = self.embedding_model_path.lock().await;
         let previous_embedding_model = embedding_model_path.clone();
-        let embedding_model: Option<PathBuf> = get_or_download_model(PyannoteModel::Embedding)
-            .await
-            .ok()
-            .map(|model| model.path);
+        // LegalTime DPA v6: speaker embeddings are never computed (see new()).
+        let embedding_model: Option<PathBuf> = None;
 
         let mut embedding_extractor = self.embedding_extractor.lock().await;
         let had_embedding_extractor = embedding_extractor.is_some();
