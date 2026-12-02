@@ -137,7 +137,10 @@ tinfoil = { git = "https://github.com/tinfoilsh/tinfoil-rs", rev = "82143d767b54
 moka = { version = "0.12", features = ["future"] }
 
 # SQLite bundled C lib (pinned so all crates link the same copy)
-libsqlite3-sys = { version = "0.26", features = ["bundled"] }
+# LegalTime DPA v6: SQLCipher (AES-256) so db.sqlite can be encrypted at rest
+# (LEGALTIME_DB_KEY). With no key SQLCipher reads/writes plain SQLite exactly
+# like stock SQLite. rusqlite 0.29 (screenpipe-a11y) links this same crate.
+libsqlite3-sys = { version = "0.26", features = ["bundled-sqlcipher-vendored-openssl"] }
 
 # String similarity
 strsim = "0.10"

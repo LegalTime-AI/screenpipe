@@ -20,6 +20,7 @@
 //! or a TOML config file. Both paths produce the same type that the
 //! engine consumes.
 
+pub mod db_key;
 mod defaults;
 mod persistence;
 mod recording;

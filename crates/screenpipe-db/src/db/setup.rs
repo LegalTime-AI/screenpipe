@@ -29,8 +29,15 @@ impl DatabaseManager {
         // write_queue's runtime recovery (see ensure_db_parent_dir).
         crate::write_queue::ensure_db_parent_dir(database_path, true);
 
+        // LegalTime DPA v6: with a key (LEGALTIME_DB_KEY), the file is SQLCipher
+        // encrypted. sqlx's create_database would write a PLAIN header (it opens
+        // unkeyed in WAL mode), so a keyed engine creates the file through its
+        // own keyed connection below instead.
+        let keyed = crate::db_key::db_encrypted()
+            && !screenpipe_config::db_key::is_memory_db_target(database_path);
+
         // Create the database if it doesn't exist
-        if !sqlx::Sqlite::database_exists(&connection_string).await? {
+        if !keyed && !sqlx::Sqlite::database_exists(&connection_string).await? {
             sqlx::Sqlite::create_database(&connection_string).await?;
         }
 
@@ -53,6 +60,8 @@ impl DatabaseManager {
         for (pragma, value) in screenpipe_config::WAL_SAFETY_PRAGMAS {
             connect_options = connect_options.pragma(pragma, value);
         }
+        // SQLCipher key first (sqlx always emits `key` before other PRAGMAs).
+        connect_options = crate::db_key::apply_db_key(connect_options, database_path);
 
         // Fresh DB conversion to journal_mode=WAL requires an exclusive lock.
         // When the pool opens read_pool + write_pool connections concurrently,
@@ -62,7 +71,11 @@ impl DatabaseManager {
         // connection before pool creation makes pool connections see a WAL'd
         // DB and skip conversion entirely — no race.
         {
-            let mut conn = connect_options.connect().await?;
+            let mut conn = connect_options
+                .clone()
+                .create_if_missing(keyed)
+                .connect()
+                .await?;
             sqlx::query("PRAGMA journal_mode=WAL")
                 .execute(&mut conn)
                 .await?;
