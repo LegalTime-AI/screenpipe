@@ -803,12 +803,18 @@ async fn main() -> anyhow::Result<()> {
     // LegalTime DPA v6: a key that was passed but is malformed must not fall
     // back to a plain database: fail closed. The key itself is never logged.
     if db_key_env_set && !db_key_valid {
-        error!("database key env var is set but invalid (expected 64 hex chars); refusing to start");
+        error!(
+            "database key env var is set but invalid (expected 64 hex chars); refusing to start"
+        );
         anyhow::bail!("invalid database key");
     }
     info!(
         "local database encryption: {}",
-        if db_key_valid { "on (SQLCipher)" } else { "off" }
+        if db_key_valid {
+            "on (SQLCipher)"
+        } else {
+            "off"
+        }
     );
 
     if let Err(e) = screenpipe_engine::power::set_keep_awake(config.keep_computer_awake) {

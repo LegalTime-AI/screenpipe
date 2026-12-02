@@ -24,12 +24,15 @@ fn temp_db_path(tag: &str) -> std::path::PathBuf {
 }
 
 async fn count_tables(path: &std::path::Path, key: Option<&str>) -> Result<i64, sqlx::Error> {
-    let mut opts = SqliteConnectOptions::from_str(&format!("sqlite:{}", path.display()))?
-        .read_only(true);
+    let mut opts =
+        SqliteConnectOptions::from_str(&format!("sqlite:{}", path.display()))?.read_only(true);
     if let Some(k) = key {
         opts = opts.pragma("key", format!("\"x'{k}'\""));
     }
-    let pool = SqlitePoolOptions::new().max_connections(1).connect_with(opts).await?;
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(opts)
+        .await?;
     let n: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM sqlite_master")
         .fetch_one(&pool)
         .await?;
@@ -72,8 +75,13 @@ async fn keyed_engine_database_is_encrypted_at_rest() {
         count_tables(&path, None).await.is_err(),
         "db must be unreadable without the key"
     );
-    let n = count_tables(&path, Some(KEY_HEX)).await.expect("readable with key");
-    assert!(n > 5, "migrations ran in the encrypted db ({n} schema objects)");
+    let n = count_tables(&path, Some(KEY_HEX))
+        .await
+        .expect("readable with key");
+    assert!(
+        n > 5,
+        "migrations ran in the encrypted db ({n} schema objects)"
+    );
     assert!(
         count_tables(&path, Some(&"00".repeat(32))).await.is_err(),
         "wrong key must not open the db"
