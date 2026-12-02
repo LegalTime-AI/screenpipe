@@ -23,6 +23,7 @@ log = { workspace = true }
 anyhow = { workspace = true }
 screenpipe-core = { path = "../screenpipe-core" }
 screenpipe-secrets = { path = "../screenpipe-secrets" }
+screenpipe-config = { path = "../screenpipe-config" }
 screenpipe-vault = { path = "../screenpipe-vault" }
 tracing = { workspace = true }
 # NOTE: dropped the `rsa` feature — it pulls `rsa = "0.10.0-rc.12"` which

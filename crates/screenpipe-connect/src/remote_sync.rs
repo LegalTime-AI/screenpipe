@@ -637,6 +637,17 @@ async fn snapshot_db(live_db: &Path, dest: &Path) -> Result<()> {
         .read_only(true)
         // No journal file is created for read-only opens, but be explicit:
         .create_if_missing(false);
+    // LegalTime DPA v6: an encrypted engine db.sqlite opens with its SQLCipher
+    // key; the VACUUM INTO snapshot is then encrypted with the same key.
+    let opts = match screenpipe_config::db_key::db_key_pragma_value() {
+        Some(value) => {
+            use sqlx::ConnectOptions;
+            opts.pragma("key", value)
+                .log_statements(log::LevelFilter::Off)
+                .log_slow_statements(log::LevelFilter::Off, std::time::Duration::from_secs(3600))
+        }
+        None => opts,
+    };
 
     let pool = SqlitePoolOptions::new()
         .max_connections(1)

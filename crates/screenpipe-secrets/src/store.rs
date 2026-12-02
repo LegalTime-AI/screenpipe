@@ -58,6 +58,18 @@ fn secret_connect_options(db_path: &str) -> SqliteConnectOptions {
     for (pragma, value) in screenpipe_config::WAL_SAFETY_PRAGMAS {
         options = options.pragma(pragma, value);
     }
+    // LegalTime DPA v6: the secret store shares db.sqlite with the engine, so
+    // it must open it with the same SQLCipher key (see screenpipe_config::db_key).
+    // sqlx's init PRAGMAs (with the key) run as one logged statement: never log.
+    if !screenpipe_config::db_key::is_memory_db_target(db_path) {
+        if let Some(value) = screenpipe_config::db_key::db_key_pragma_value() {
+            use sqlx::ConnectOptions;
+            options = options
+                .pragma("key", value)
+                .log_statements(log::LevelFilter::Off)
+                .log_slow_statements(log::LevelFilter::Off, Duration::from_secs(3600));
+        }
+    }
     options
 }
 
