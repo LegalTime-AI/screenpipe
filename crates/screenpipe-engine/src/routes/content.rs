@@ -398,7 +398,7 @@ pub(crate) async fn add_frame_to_db(
 }
 
 pub(crate) fn encode_frame_from_file_path(file_path: &str) -> Result<Vec<u8>, anyhow::Error> {
-    let image = image::open(file_path)?;
+    let image = crate::snapshot_io::open_image(file_path)?;
     let mut buffer = Vec::new();
     image.write_to(&mut std::io::Cursor::new(&mut buffer), ImageFormat::Png)?;
     Ok(buffer)

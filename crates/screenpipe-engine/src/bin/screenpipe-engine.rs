@@ -1439,7 +1439,13 @@ async fn main() -> anyhow::Result<()> {
     // Start background snapshot compaction (JPEG → MP4) unless explicitly disabled.
     // Skipping the worker avoids the ffmpeg H.265 encoding load for users who don't
     // need the MP4 timeline UI (task-mining tools, headless analysis pipelines, etc.).
-    if !config.disable_snapshot_compaction {
+    // DPA v6 (Cloud 4(j)): with a file key, snapshots are encrypted at rest and
+    // the JPEG -> MP4 compaction (which would write plain video) never runs.
+    let encrypted_files = screenpipe_config::file_crypto::file_encryption_enabled();
+    if encrypted_files && !config.disable_snapshot_compaction {
+        info!("snapshot compaction disabled: capture files are encrypted at rest");
+    }
+    if !config.disable_snapshot_compaction && !encrypted_files {
         screenpipe_engine::start_snapshot_compaction(
             db.clone(),
             config.video_quality.clone(),
@@ -2468,7 +2474,13 @@ async fn main() -> anyhow::Result<()> {
              Toggle via Settings → Privacy → AI PII removal."
         );
     }
-    if config.async_image_pii_redaction {
+    // DPA v6 (Cloud 4(j)): the image-PII worker rewrites snapshot files in
+    // plain; never run it while capture files are encrypted at rest.
+    let image_pii_allowed = !screenpipe_config::file_crypto::file_encryption_enabled();
+    if config.async_image_pii_redaction && !image_pii_allowed {
+        info!("image-PII worker skipped: capture files are encrypted at rest");
+    }
+    if config.async_image_pii_redaction && image_pii_allowed {
         use screenpipe_redact::adapters::rfdetr::{RfdetrConfig, RfdetrRedactor};
         use screenpipe_redact::image::worker::{ImageWorker, ImageWorkerConfig};
         use screenpipe_redact::{ImageRedactionPolicy, ImageRedactor};

@@ -22,6 +22,7 @@
 
 pub mod db_key;
 mod defaults;
+pub mod file_crypto;
 mod persistence;
 mod recording;
 pub mod screen_lock;

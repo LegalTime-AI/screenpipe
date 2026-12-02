@@ -397,8 +397,8 @@ async fn generate_thumbnail(
     let remove_after_resize = !candidate.is_snapshot;
     let resized_path = image_path.clone();
     let generated = tokio::task::spawn_blocking(move || {
-        let image = image::open(&resized_path)?;
-        resize_image_to_jpeg(image, width, quality)
+        let image = crate::snapshot_io::open_image(&resized_path)?;
+        Ok::<_, anyhow::Error>(resize_image_to_jpeg(image, width, quality)?)
     })
     .await;
 
@@ -1292,7 +1292,7 @@ pub async fn run_frame_ocr(
     let image = if is_snapshot {
         match tokio::task::spawn_blocking({
             let path = file_path.clone();
-            move || image::open(&path)
+            move || crate::snapshot_io::open_image(&path)
         })
         .await
         {
@@ -1317,7 +1317,7 @@ pub async fn run_frame_ocr(
         match extract_frame_from_video(&file_path, offset_index, "95").await {
             Ok(temp_path) => match tokio::task::spawn_blocking({
                 let p = temp_path.clone();
-                move || image::open(&p)
+                move || crate::snapshot_io::open_image(&p)
             })
             .await
             {
@@ -1403,6 +1403,26 @@ pub async fn run_frame_ocr(
 }
 
 pub(crate) async fn serve_file(path: &str) -> Result<Response, (StatusCode, JsonResponse<Value>)> {
+    // DPA v6 (Cloud 4(j)): encrypted snapshots are decrypted in memory and
+    // served with no-store, so no plain copy lands in an HTTP cache on disk.
+    if crate::snapshot_io::is_encrypted_file(path).await {
+        return match crate::snapshot_io::read_snapshot_bytes(path).await {
+            Ok(bytes) => Response::builder()
+                .header("content-type", "image/jpeg")
+                .header("cache-control", "no-store")
+                .body(Body::from(bytes))
+                .map_err(|e| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        JsonResponse(json!({"error": format!("Failed to create response: {}", e)})),
+                    )
+                }),
+            Err(_) => Err((
+                StatusCode::NOT_FOUND,
+                JsonResponse(json!({"error": "Snapshot could not be decrypted"})),
+            )),
+        };
+    }
     match File::open(path).await {
         Ok(file) => {
             let stream = ReaderStream::new(file);

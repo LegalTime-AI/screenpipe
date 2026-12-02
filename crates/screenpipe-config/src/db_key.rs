@@ -64,6 +64,12 @@ pub fn db_key_pragma_value() -> Option<String> {
         .map(|hex| format!("\"x'{hex}'\""))
 }
 
+/// The raw key as 64 lowercase hex chars, for the capture-file cipher
+/// ([`crate::file_crypto`]). Never pass this to a log or error message.
+pub(crate) fn db_key_hex() -> Option<String> {
+    DB_KEY.get_or_init(load_from_env).clone()
+}
+
 /// True for in-memory / temp SQLite targets that must never be keyed.
 pub fn is_memory_db_target(path: &str) -> bool {
     path.is_empty() || path.contains(":memory:") || path.contains("mode=memory")

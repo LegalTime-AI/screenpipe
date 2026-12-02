@@ -7634,7 +7634,9 @@ dependencies = [
 name = "screenpipe-config"
 version = "0.4.25"
 dependencies = [
+ "aes-gcm",
  "dirs 6.0.0",
+ "getrandom 0.3.4",
  "serde",
  "serde_json",
  "specta",
@@ -7944,6 +7946,7 @@ dependencies = [
  "rusty-tesseract",
  "sck-rs",
  "screenpipe-a11y",
+ "screenpipe-config",
  "screenpipe-connect",
  "screenpipe-core",
  "screenpipe-db",
