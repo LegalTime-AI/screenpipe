@@ -103,12 +103,21 @@ impl SnapshotWriter {
             image
         };
 
-        let file = fs::File::create(&path)?;
-        let mut writer = BufWriter::new(file);
-        let mut encoder = JpegEncoder::new_with_quality(&mut writer, quality);
-        encoder.encode_image(img)?;
-        writer.flush()?;
-        writer.get_ref().sync_all()?;
+        if screenpipe_config::file_crypto::file_encryption_enabled() {
+            // DPA v6 (Cloud 4(j)): encode in memory and write only the
+            // LTE1-sealed bytes ({path}.tmp, fsync, rename): no plain JPEG
+            // ever touches the disk.
+            let mut jpeg = Vec::with_capacity(256 * 1024);
+            JpegEncoder::new_with_quality(&mut jpeg, quality).encode_image(img)?;
+            screenpipe_config::file_crypto::write_capture_file(&path, &jpeg)?;
+        } else {
+            let file = fs::File::create(&path)?;
+            let mut writer = BufWriter::new(file);
+            let mut encoder = JpegEncoder::new_with_quality(&mut writer, quality);
+            encoder.encode_image(img)?;
+            writer.flush()?;
+            writer.get_ref().sync_all()?;
+        }
 
         debug!(
             "snapshot written: {} ({}x{} -> {}x{}, q={})",

@@ -219,7 +219,7 @@ async fn compact_chunk(
     let (frame_w, frame_h) = {
         let mut dims = None;
         for (_, snapshot_path, _) in frames {
-            if let Ok(img) = image::open(Path::new(snapshot_path)) {
+            if let Ok(img) = crate::snapshot_io::open_image(Path::new(snapshot_path)) {
                 dims = Some((img.width(), img.height()));
                 break;
             }
@@ -279,7 +279,7 @@ async fn compact_chunk(
         }
 
         // Pass raw JPEG bytes directly to ffmpeg (no Rust-side decode needed)
-        match tokio::fs::read(jpeg_path).await {
+        match crate::snapshot_io::read_snapshot_bytes(jpeg_path).await {
             Ok(jpeg_bytes) => {
                 if let Err(e) = write_frame_to_ffmpeg(&mut stdin, &jpeg_bytes).await {
                     error!("failed to write frame to ffmpeg: {}", e);

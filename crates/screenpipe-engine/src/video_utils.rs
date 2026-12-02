@@ -131,6 +131,23 @@ pub async fn extract_frame(file_path: &str, offset_index: i64) -> Result<String>
         .unwrap_or(false);
     let seek = !is_image && offset_seconds > 0.0;
 
+    // DPA v6 (Cloud 4(j)): an encrypted snapshot is decoded in memory (ffmpeg
+    // cannot read it, and no plain temp file may be written).
+    if is_image && crate::snapshot_io::is_encrypted_file(file_path).await {
+        let bytes = crate::snapshot_io::read_snapshot_bytes(file_path).await?;
+        let jpeg = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+            let img = image::load_from_memory(&bytes)?;
+            let (w, h) = ((img.width() * 3 / 4).max(1), (img.height() * 3 / 4).max(1));
+            let img = img.resize_exact(w, h, image::imageops::FilterType::Triangle);
+            let mut out = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 75)
+                .encode_image(&img.to_rgb8())?;
+            Ok(out)
+        })
+        .await??;
+        return Ok(general_purpose::STANDARD.encode(jpeg));
+    }
+
     debug!(
         "extracting frame from {} at offset {} (seek={})",
         file_path, offset_str, seek
