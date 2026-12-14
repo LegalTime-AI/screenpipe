@@ -416,8 +416,14 @@ impl TreeWalkerPlatform for WindowsTreeWalker {
         // Per-app document_path resolution from on-disk state files
         // (Obsidian config + VS Code-fork state.vscdb). Returns None
         // for any unknown app or any failure — never panics.
-        let document_path =
-            super::electron_docs::resolve_electron_doc_path(&app_name.to_lowercase());
+        // Word / Excel / PowerPoint / Acrobat: the app's own recent-files list
+        // in the registry, matched to the window's document name (passive,
+        // no UIA). See windows_office_docs.rs.
+        let document_path = super::windows_office_docs::resolve_office_doc_path(
+            &app_lower,
+            &window_name,
+        )
+        .or_else(|| super::electron_docs::resolve_electron_doc_path(&app_name.to_lowercase()));
         // Focused-window frame normalized to the monitor's extent. Both
         // rects come from the same DPI-virtualized coordinate space
         // (GetWindowRect + MonitorFromWindow's rcMonitor), so the fractions
@@ -480,6 +486,9 @@ fn passive_snapshot(
 ) -> TreeSnapshot {
     let monitor_rect = get_monitor_rect(hwnd);
     let window_rect = get_window_rect(hwnd);
+    // Registry-only (no UIA), so safe for UIA-passive apps too.
+    let document_path =
+        super::windows_office_docs::resolve_office_doc_path(&app_name.to_lowercase(), &window_name);
     let window_bounds = match (&window_rect, &monitor_rect) {
         (Some(w), Some(m))
             if m.width > 0.0 && m.height > 0.0 && monitor_matches_config(m, config) =>
@@ -500,7 +509,7 @@ fn passive_snapshot(
         text_content: String::new(),
         nodes: Vec::new(),
         browser_url: None,
-        document_path: None,
+        document_path,
         timestamp: Utc::now(),
         node_count: 0,
         walk_duration: start.elapsed(),

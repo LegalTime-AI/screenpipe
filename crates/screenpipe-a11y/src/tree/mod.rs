@@ -25,6 +25,8 @@ mod windows;
 mod windows_lines;
 #[cfg(target_os = "windows")]
 mod windows_doc_text;
+#[cfg(target_os = "windows")]
+mod windows_office_docs;
 
 pub mod cache;
 pub mod enhanced_mode_cache;
