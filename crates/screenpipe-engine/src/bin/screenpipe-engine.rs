@@ -827,13 +827,9 @@ async fn main() -> anyhow::Result<()> {
     // child spawns so ffmpeg/pipe children inherit the class.
     screenpipe_engine::process_priority::set_background_priority();
 
-    // Non-blocking update check — runs in background, prints banner if outdated
-    tokio::spawn(async {
-        screenpipe_engine::cli_reminder::check_for_updates().await;
-    });
-
-    // Periodic terminal nudge to install the desktop app (CLI-only).
-    screenpipe_engine::cli_reminder::spawn();
+    // LegalTime: no update check (registry.npmjs.org) and no desktop-app reminders.
+    // The LegalTime app pins and updates the engine itself; the engine makes no
+    // outbound call of its own (DPA v6 / SOC 2 data-flow inventory).
 
     // Initialize Sentry only if telemetry is enabled
     let _sentry_guard = if config.analytics_enabled {
@@ -1653,6 +1649,9 @@ async fn main() -> anyhow::Result<()> {
         eprintln!("       → https://screenpi.pe/onboarding");
         eprintln!();
     }
+
+    // LegalTime: this engine's local API serves only the routes the desktop app uses.
+    screenpipe_engine::server::enable_legaltime_route_allowlist();
 
     let mut server = SCServer::new(
         db_server,

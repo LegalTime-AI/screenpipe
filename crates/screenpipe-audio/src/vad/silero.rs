@@ -113,6 +113,13 @@ impl SileroVad {
             return Ok(path);
         }
 
+        // LegalTime: the model is shipped inside the engine, never downloaded.
+        if crate::bundled_models::write_if_bundled("silero_vad_v5.onnx", &path).await? {
+            let mut cached = MODEL_PATH.lock().await;
+            *cached = Some(path.clone());
+            return Ok(path);
+        }
+
         if DOWNLOADING
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
