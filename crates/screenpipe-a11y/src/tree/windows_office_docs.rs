@@ -69,8 +69,9 @@ impl DocApp {
 }
 
 /// Document name from the window title, or None for a title that is not a
-/// document window ("Word", "Adobe Acrobat Reader (64-bit)", "Book1 - Excel"
-/// still yields "Book1", which then simply matches nothing).
+/// document window ("Word", "Adobe Acrobat Reader (64-bit)"). The name can
+/// still carry Office status segments ("Deed - Last saved by Ann -
+/// Compatibility Mode"); [`name_candidates`] handles those.
 pub(crate) fn title_doc_name(app: DocApp, title: &str) -> Option<String> {
     let t = title.trim();
     let name = match app {
@@ -80,8 +81,7 @@ pub(crate) fn title_doc_name(app: DocApp, title: &str) -> Option<String> {
                 DocApp::Excel => "excel",
                 _ => "powerpoint",
             };
-            let base = strip_app_suffix(t, suffix)?;
-            strip_office_tags(&base)?
+            strip_brackets(&strip_app_suffix(t, suffix)?)
         }
         DocApp::Acrobat => {
             let lower = t.to_lowercase();
@@ -92,10 +92,9 @@ pub(crate) fn title_doc_name(app: DocApp, title: &str) -> Option<String> {
             let head = t[..idx].trim_end();
             let head = head
                 .strip_suffix('-')
-                .or_else(|| head.strip_suffix('–'))
-                .or_else(|| head.strip_suffix('—'))?
-                .trim();
-            strip_office_tags(head)?
+                .or_else(|| head.strip_suffix('\u{2013}'))
+                .or_else(|| head.strip_suffix('\u{2014}'))?;
+            strip_brackets(head)
         }
     };
     let name = name.trim().to_string();
@@ -122,7 +121,7 @@ fn strip_app_suffix(title: &str, app_word: &str) -> Option<String> {
     for app in [format!("microsoft {app_word}"), app_word.to_string()] {
         if lower.ends_with(&app) {
             let head = t[..t.len() - app.len()].trim_end();
-            for sep in ['-', '–', '—'] {
+            for sep in ['-', '\u{2013}', '\u{2014}'] {
                 if let Some(h) = head.strip_suffix(sep) {
                     if h.ends_with(char::is_whitespace) {
                         return Some(h.trim_end().to_string());
@@ -134,8 +133,8 @@ fn strip_app_suffix(title: &str, app_word: &str) -> Option<String> {
     None
 }
 
-/// Drop "[Read-Only]", "[Compatibility Mode]" and " - Protected View"-style tags.
-fn strip_office_tags(s: &str) -> Option<String> {
+/// Drop "[Read-Only]" / "[Compatibility Mode]" style tags.
+fn strip_brackets(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut depth = 0u32;
     for c in s.chars() {
@@ -146,38 +145,34 @@ fn strip_office_tags(s: &str) -> Option<String> {
             _ => {}
         }
     }
-    let mut out = out.trim().to_string();
-    loop {
-        let lower = out.to_lowercase();
-        let mut changed = false;
-        for tag in [
-            "compatibility mode",
-            "protected view",
-            "read-only",
-            "autorecovered",
-            "repaired",
-            "saved to this pc",
-            "saved",
-        ] {
-            if lower.ends_with(tag) {
-                let head = out[..out.len() - tag.len()].trim_end();
-                for sep in ['-', '–', '—', '•'] {
-                    if let Some(h) = head.strip_suffix(sep) {
-                        out = h.trim_end().to_string();
-                        changed = true;
-                        break;
-                    }
-                }
-                if changed {
-                    break;
-                }
-            }
-        }
-        if !changed {
-            break;
+    out.trim().to_string()
+}
+
+/// The full name, then each shorter prefix ending at a " - " / " \u{2013} " /
+/// " \u{2014} " / " \u{2022} " separator, longest first. Office appends status
+/// segments ("Last saved by Ann", "Compatibility Mode", "Read-Only", "Saved
+/// to this PC", localized), while file names can contain " - " themselves,
+/// so the caller tries each candidate against the recent-files list.
+pub(crate) fn name_candidates(name: &str) -> Vec<String> {
+    let mut cuts: Vec<usize> = Vec::new();
+    let chars: Vec<(usize, char)> = name.char_indices().collect();
+    for i in 1..chars.len().saturating_sub(1) {
+        let (pos, c) = chars[i];
+        if matches!(c, '-' | '\u{2013}' | '\u{2014}' | '\u{2022}')
+            && chars[i - 1].1.is_whitespace()
+            && chars[i + 1].1.is_whitespace()
+        {
+            cuts.push(pos);
         }
     }
-    Some(out)
+    let mut out = vec![name.trim().to_string()];
+    for &pos in cuts.iter().rev() {
+        let c = name[..pos].trim().to_string();
+        if !c.is_empty() && !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Path out of one Office MRU value: `[F..][T..][O..]*C:\x\y.docx` -> `C:\x\y.docx`.
@@ -243,11 +238,30 @@ fn file_name(p: &str) -> &str {
 }
 
 /// The one recent path whose file name is `name` (with or without an
-/// extension of this app). None when none, several, or a temp location.
+/// extension of this app). Tries [`name_candidates`] longest first; the
+/// first candidate with any hit decides. None when none, several, or a temp
+/// location.
 pub(crate) fn match_recent(app: DocApp, paths: &[String], name: &str) -> Option<String> {
+    for cand in name_candidates(name) {
+        match match_exact(app, paths, &cand) {
+            Hit::None => continue,
+            Hit::Ambiguous => return None,
+            Hit::One(p) => return if is_usable_path(&p) { Some(p) } else { None },
+        }
+    }
+    None
+}
+
+enum Hit {
+    None,
+    One(String),
+    Ambiguous,
+}
+
+fn match_exact(app: DocApp, paths: &[String], name: &str) -> Hit {
     let n = name.trim().to_lowercase();
     if n.is_empty() {
-        return None;
+        return Hit::None;
     }
     let exts = app.extensions();
     let mut hit: Option<&String> = None;
@@ -269,14 +283,12 @@ pub(crate) fn match_recent(app: DocApp, paths: &[String], name: &str) -> Option<
                 hit_key = key;
             }
             Some(_) if hit_key == key => {}
-            Some(_) => return None, // ambiguous
+            Some(_) => return Hit::Ambiguous,
         }
     }
-    let p = hit?;
-    if is_usable_path(p) {
-        Some(p.clone())
-    } else {
-        None
+    match hit {
+        Some(p) => Hit::One(p.clone()),
+        None => Hit::None,
     }
 }
 
@@ -519,7 +531,11 @@ mod tests {
         assert_eq!(w("Deed of Trust - Word").as_deref(), Some("Deed of Trust"));
         assert_eq!(w("Deed of Trust - Word (Unlicensed Product)").as_deref(), Some("Deed of Trust"));
         assert_eq!(w("Deed of Trust [Compatibility Mode] - Word").as_deref(), Some("Deed of Trust"));
-        assert_eq!(w("Deed of Trust  -  Read-Only - Word").as_deref(), Some("Deed of Trust"));
+        assert_eq!(w("Deed of Trust  -  Compatibility Mode - Microsoft Word").as_deref(), Some("Deed of Trust  -  Compatibility Mode"));
+        assert_eq!(
+            w("Deed of Trust  -  Last saved by user  -  Compatibility Mode - Word").as_deref(),
+            Some("Deed of Trust  -  Last saved by user  -  Compatibility Mode")
+        );
         assert_eq!(w("Deed of Trust.docx - Microsoft Word").as_deref(), Some("Deed of Trust.docx"));
         assert_eq!(w("Smith - Jones Lease - Word").as_deref(), Some("Smith - Jones Lease"));
         assert_eq!(w("Word"), None);
@@ -540,6 +556,19 @@ mod tests {
         assert_eq!(a("Lease.pdf (SECURED) - Adobe Acrobat Reader").as_deref(), Some("Lease.pdf (SECURED)"));
         assert_eq!(a("Adobe Acrobat Reader (64-bit)"), None);
         assert_eq!(a("Lease.pdf"), None);
+    }
+
+    #[test]
+    fn candidates() {
+        assert_eq!(
+            name_candidates("Deed of Trust  -  Last saved by user  -  Compatibility Mode"),
+            vec![
+                "Deed of Trust  -  Last saved by user  -  Compatibility Mode".to_string(),
+                "Deed of Trust  -  Last saved by user".to_string(),
+                "Deed of Trust".to_string()
+            ]
+        );
+        assert_eq!(name_candidates("Smith-Jones"), vec!["Smith-Jones".to_string()]);
     }
 
     #[test]
@@ -578,6 +607,17 @@ mod tests {
         assert_eq!(match_recent(DocApp::Word, &paths, "Unsaved"), None);
         assert_eq!(match_recent(DocApp::Acrobat, &paths, "Lease.pdf").as_deref(), Some(r"\\fs01\Matters\Delta\Lease.pdf"));
         assert_eq!(match_recent(DocApp::Excel, &paths, "Deed of Trust"), None, "wrong app extension");
+        assert_eq!(
+            match_recent(DocApp::Word, &paths, "Deed of Trust  -  Last saved by user  -  Compatibility Mode").as_deref(),
+            Some(r"C:\Clients\Acme\Deed of Trust.docx")
+        );
+        assert_eq!(match_recent(DocApp::Word, &paths, "Engagement Letter - Read-Only"), None, "ambiguous after strip");
+        let dashed: Vec<String> = vec![r"C:\Clients\Smith - Jones Lease.docx".into(), r"C:\Clients\Smith.docx".into()];
+        assert_eq!(
+            match_recent(DocApp::Word, &dashed, "Smith - Jones Lease - Saved").as_deref(),
+            Some(r"C:\Clients\Smith - Jones Lease.docx"),
+            "longest candidate wins"
+        );
     }
 
     #[test]
