@@ -23,6 +23,8 @@ mod macos_lines;
 mod windows;
 #[cfg(target_os = "windows")]
 mod windows_lines;
+#[cfg(target_os = "windows")]
+mod windows_doc_text;
 
 pub mod cache;
 pub mod enhanced_mode_cache;

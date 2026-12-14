@@ -365,6 +365,19 @@ impl TreeWalkerPlatform for WindowsTreeWalker {
             &mut hit_ignored_extension,
         );
 
+        // Step 2: Word/Acrobat page body via UIA TextPattern on the Document
+        // element only (hard timeout + char cap). Stored as a Document node
+        // so it lands in accessibility_text; OCR remains the fallback.
+        if let Some(doc_text) =
+            super::windows_doc_text::read_document_text(hwnd, &app_lower, &window_lower)
+        {
+            debug!("tree walk: TextPattern document text, {} chars", doc_text.len());
+            append_text(&mut text_buffer, &doc_text);
+            let mut n = AccessibilityTreeNode::new("Document".to_string(), doc_text, 1, None);
+            n.on_screen = Some(true);
+            nodes.push(n);
+        }
+
         if hit_ignored_extension {
             debug!(
                 "skipping capture: browser extension popup matched ignored window in app={}",
