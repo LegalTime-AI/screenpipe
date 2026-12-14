@@ -3036,3 +3036,53 @@ fn test_check_signal_match_role_with_name_matches_windows_button() {
         None,
     ));
 }
+
+/// The DB browser-hint query must pick frames by real time whatever UTC
+/// offset the writer stored (`+00:00` or local `-08:00`), and must not treat
+/// older same-day frames as recent (the old text comparison did).
+#[tokio::test]
+async fn recent_browser_frames_sql_uses_real_time_for_any_offset() {
+    let pool = sqlx::SqlitePool::connect("sqlite::memory:").await.unwrap();
+    sqlx::query(
+        "CREATE TABLE frames (id INTEGER PRIMARY KEY, app_name TEXT, window_name TEXT, browser_url TEXT, timestamp TEXT)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let now = chrono::Utc::now();
+    let pst = chrono::FixedOffset::west_opt(8 * 3600).unwrap();
+    let rows = [
+        ("old-utc", (now - chrono::Duration::hours(2)).to_rfc3339()),
+        (
+            "old-local",
+            (now - chrono::Duration::hours(2))
+                .with_timezone(&pst)
+                .to_rfc3339(),
+        ),
+        ("new-utc", (now - chrono::Duration::seconds(5)).to_rfc3339()),
+        (
+            "new-local",
+            (now - chrono::Duration::seconds(5))
+                .with_timezone(&pst)
+                .to_rfc3339(),
+        ),
+    ];
+    for (w, ts) in &rows {
+        sqlx::query("INSERT INTO frames (app_name, window_name, browser_url, timestamp) VALUES ('msedge.exe', ?, NULL, ?)")
+            .bind(w)
+            .bind(ts)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    let got: Vec<(String, String, Option<String>)> = sqlx::query_as(RECENT_BROWSER_FRAMES_SQL)
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    let mut windows: Vec<String> = got.into_iter().map(|(_, w, _)| w).collect();
+    windows.sort();
+    assert_eq!(
+        windows,
+        vec!["new-local".to_string(), "new-utc".to_string()]
+    );
+}

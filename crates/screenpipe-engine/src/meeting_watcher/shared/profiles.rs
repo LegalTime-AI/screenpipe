@@ -118,7 +118,15 @@ pub fn load_detection_profiles() -> Vec<MeetingDetectionProfile> {
             app_identifiers: AppIdentifiers {
                 macos_app_names: &["microsoft teams", "teams", "msteams"],
                 windows_process_names: &["ms-teams.exe", "teams.exe"],
-                browser_url_patterns: &["teams.microsoft.com", "teams.live.com", "Microsoft Teams"],
+                // teams.cloud.microsoft: Teams web's current host (Windows now
+                // matches browser windows by page URL first, so the host must be
+                // listed; the title text alone no longer decides there).
+                browser_url_patterns: &[
+                    "teams.microsoft.com",
+                    "teams.live.com",
+                    "teams.cloud.microsoft",
+                    "Microsoft Teams",
+                ],
                 browser_title_patterns: &[],
             },
             call_signals: vec![

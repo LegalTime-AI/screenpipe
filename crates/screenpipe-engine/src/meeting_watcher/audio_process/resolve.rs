@@ -227,12 +227,15 @@ pub(crate) fn little_arc_meet_candidate(
 pub(crate) async fn db_find_browser_evidence(
     db: &DatabaseManager,
 ) -> Result<Vec<BrowserPageEvidence>, sqlx::Error> {
-    // `frames.timestamp` is RFC3339 (`...T...+00:00`). Comparing it to
-    // SQLite's `datetime()` string (`... ...`) is lexical and pulls in stale
-    // same-day frames.
+    // `frames.timestamp` is RFC3339 with the writer's UTC offset (`+00:00`,
+    // or `-08:00` as seen on a Windows QA VM 2026-12-14). Any text comparison
+    // against SQLite's `datetime()`/`strftime()` output is wrong for one of
+    // them (stale same-day frames, or no frame at all west of UTC), so compare
+    // real time with `julianday()`, over the newest frames only (rowid order).
     let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT DISTINCT app_name, window_name, browser_url FROM frames \
-         WHERE timestamp > strftime('%Y-%m-%dT%H:%M:%f+00:00', 'now', '-10 seconds') \
+        "SELECT DISTINCT app_name, window_name, browser_url FROM \
+         (SELECT app_name, window_name, browser_url, timestamp FROM frames ORDER BY id DESC LIMIT 300) \
+         WHERE julianday(timestamp) > julianday('now', '-10 seconds') \
          AND app_name IS NOT NULL AND window_name IS NOT NULL",
     )
     .fetch_all(&db.pool)

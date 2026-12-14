@@ -32,17 +32,23 @@ mod macos;
 mod null;
 #[cfg(target_os = "windows")]
 mod windows;
+#[cfg(target_os = "windows")]
+mod windows_omnibox;
 
 #[cfg(target_os = "macos")]
 pub(crate) use macos::{
     browser_window_titles, discord_profile, find_running_meeting_apps, resolve_browser_pid,
 };
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub(crate) use null::resolve_browser_pid;
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub(crate) use null::{discord_profile, find_running_meeting_apps};
 #[cfg(target_os = "windows")]
-pub(crate) use windows::{discord_profile, find_running_meeting_apps};
+pub(crate) use windows::{
+    discord_profile, find_running_meeting_apps, resolve_browser_pid, windows_for_exe,
+};
+#[cfg(target_os = "windows")]
+pub(crate) use windows_omnibox::browser_window_url;
 
 /// Scan interval when actively tracking a meeting (Confirming/Active/Ending).
 pub(crate) const ACTIVE_SCAN_INTERVAL: Duration = Duration::from_secs(5);
