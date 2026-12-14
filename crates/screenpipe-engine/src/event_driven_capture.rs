@@ -450,6 +450,17 @@ impl EventDrivenCapture {
         self.last_idle_reference = now;
     }
 
+    /// Record a capture attempt that wrote no frame (content dedup, window
+    /// filter, corrupt frame). Only the debounce clock moves; the idle floor
+    /// keeps counting from the last frame actually written. Re-arming it here
+    /// let a stream of keystroke/click triggers whose captures were skipped
+    /// push the guaranteed idle capture out indefinitely: on the Windows QA VM
+    /// (2026-12-14) continuous typing in WordPad produced one text frame per
+    /// ~61 s with a 10 s floor configured.
+    pub fn mark_attempted(&mut self) {
+        self.last_capture = Instant::now();
+    }
+
     /// Phase the next idle capture without changing the normal debounce clock.
     pub fn phase_next_idle_capture(&mut self, delay: Duration) {
         let idle_interval = Duration::from_millis(self.effective_idle_capture_interval_ms());
@@ -1564,7 +1575,14 @@ pub async fn event_driven_capture_loop(
 
                 match capture_result {
                     Ok(Ok(output)) => {
-                        state.mark_captured();
+                        // A skipped Idle capture (filtered window, lock
+                        // screen) still re-arms the floor, or it would retry
+                        // every tick.
+                        if output.result.is_some() || matches!(trigger, CaptureTrigger::Idle) {
+                            state.mark_captured();
+                        } else {
+                            state.mark_attempted();
+                        }
 
                         if consecutive_capture_errors > 0 {
                             info!(
@@ -3755,6 +3773,20 @@ mod tests {
             .checked_sub(Duration::from_millis(150))
             .unwrap_or(Instant::now());
         assert!(state.needs_idle_capture());
+    }
+
+    #[test]
+    fn test_skipped_capture_keeps_idle_floor() {
+        let mut state = EventDrivenCapture::new(EventDrivenCaptureConfig {
+            idle_capture_interval_ms: 10,
+            ..Default::default()
+        });
+        state.mark_captured();
+        std::thread::sleep(Duration::from_millis(15));
+        // A deduped keystroke capture must not push the idle floor out.
+        state.mark_attempted();
+        assert!(state.needs_idle_capture());
+        assert!(!state.can_capture_checkpoint());
     }
 
     #[test]
