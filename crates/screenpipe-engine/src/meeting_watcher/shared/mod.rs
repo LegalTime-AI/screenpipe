@@ -4,6 +4,7 @@
 
 //! Cross-platform meeting-detection logic, split by responsibility.
 
+pub(crate) mod browser_process;
 pub(crate) mod calendar;
 pub(crate) mod ignore;
 pub(crate) mod profiles;
@@ -12,6 +13,7 @@ pub(crate) mod signal_match;
 pub(crate) mod state;
 pub(crate) mod telemetry;
 
+pub(crate) use browser_process::*;
 pub(crate) use calendar::*;
 pub(crate) use ignore::*;
 pub(crate) use profiles::*;

@@ -33,6 +33,18 @@ pub(crate) fn apps_present_scan_interval(
     }
 }
 
+/// Time filter in real time, not text: `frames.timestamp` carries the
+/// writer's UTC offset (Windows QA VM 2026-12-14: `...T10:37:34-08:00`),
+/// so comparing it as text to SQLite's `datetime('now', ...)`
+/// (`... 18:37:15`, UTC, space separator) matched every same-day frame:
+/// a call from the morning stayed "recent" all day once a browser PID
+/// resolves (Windows now does). `julianday()` parses any offset. Only
+/// the newest frames are examined (rowid order), so this stays cheap.
+pub(crate) const RECENT_BROWSER_FRAMES_SQL: &str = "SELECT DISTINCT app_name, window_name, browser_url FROM \
+         (SELECT app_name, window_name, browser_url, timestamp FROM frames ORDER BY id DESC LIMIT 600) \
+         WHERE julianday(timestamp) > julianday('now', '-30 seconds') \
+         AND app_name IS NOT NULL AND window_name IS NOT NULL";
+
 /// Query recent frames from the DB to find browser windows with meeting URLs.
 ///
 /// This is more reliable than live AX queries because some browsers (Arc) don't
@@ -42,13 +54,9 @@ pub(crate) async fn db_find_browser_meetings(
     profiles: &[MeetingDetectionProfile],
 ) -> Result<Vec<RunningMeetingApp>, sqlx::Error> {
     let mut results = Vec::new();
-    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT DISTINCT app_name, window_name, browser_url FROM frames \
-         WHERE timestamp > datetime('now', '-30 seconds') \
-         AND app_name IS NOT NULL AND window_name IS NOT NULL",
-    )
-    .fetch_all(&db.pool)
-    .await?;
+    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(RECENT_BROWSER_FRAMES_SQL)
+        .fetch_all(&db.pool)
+        .await?;
 
     for (app_name, window_name, browser_url) in &rows {
         for (idx, profile) in profiles.iter().enumerate() {

@@ -38,7 +38,7 @@ pub(crate) fn discord_profile() -> Option<MeetingDetectionProfile> {
     None
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 pub(crate) fn resolve_browser_pid(_app: &str) -> i32 {
     -1
 }

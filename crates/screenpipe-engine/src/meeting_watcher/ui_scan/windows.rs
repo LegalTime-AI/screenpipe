@@ -8,6 +8,9 @@ use super::*;
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
+/// Total time one scan may spend reading browser address bars.
+const OMNIBOX_SCAN_BUDGET: Duration = Duration::from_millis(1_500);
+
 /// Process info from Windows process enumeration.
 #[derive(Debug, Clone)]
 pub(crate) struct WindowsProcessInfo {
@@ -70,8 +73,8 @@ pub(crate) fn windows_get_process_name(pid: i32) -> Option<String> {
         .map(|p| p.name)
 }
 
-/// Enumerate visible window titles and their PIDs on Windows.
-pub(crate) fn windows_enumerate_window_titles() -> Vec<(i32, String)> {
+/// Enumerate visible top-level windows: (pid, title, hwnd).
+pub(crate) fn windows_enumerate_windows() -> Vec<(i32, String, isize)> {
     use ::windows::Win32::Foundation::{BOOL, HWND, LPARAM};
     use ::windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible,
@@ -83,10 +86,10 @@ pub(crate) fn windows_enumerate_window_titles() -> Vec<(i32, String)> {
     // made `Arc::try_unwrap` always return Err, and the trailing
     // `unwrap_or_default()` silently replaced the collected results with an
     // empty Vec — killing every browser meeting detection on Windows.
-    let results: Mutex<Vec<(i32, String)>> = Mutex::new(Vec::new());
+    let results: Mutex<Vec<(i32, String, isize)>> = Mutex::new(Vec::new());
 
     unsafe extern "system" fn enum_callback(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let results = &*(lparam.0 as *const Mutex<Vec<(i32, String)>>);
+        let results = &*(lparam.0 as *const Mutex<Vec<(i32, String, isize)>>);
 
         if IsWindowVisible(hwnd).as_bool() {
             let mut text = [0u16; 512];
@@ -96,7 +99,7 @@ pub(crate) fn windows_enumerate_window_titles() -> Vec<(i32, String)> {
                 let mut pid: u32 = 0;
                 GetWindowThreadProcessId(hwnd, Some(&mut pid));
                 if let Ok(mut r) = results.lock() {
-                    r.push((pid as i32, title));
+                    r.push((pid as i32, title, hwnd.0 as isize));
                 }
             }
         }
@@ -106,11 +109,40 @@ pub(crate) fn windows_enumerate_window_titles() -> Vec<(i32, String)> {
     unsafe {
         let _ = EnumWindows(
             Some(enum_callback),
-            LPARAM(&results as *const Mutex<Vec<(i32, String)>> as isize),
+            LPARAM(&results as *const Mutex<Vec<(i32, String, isize)>> as isize),
         );
     }
 
     results.into_inner().unwrap_or_default()
+}
+
+/// Visible top-level windows (pid, title, hwnd) owned by processes whose
+/// image name is `exe` (case-insensitive).
+pub(crate) fn windows_for_exe(exe: &str) -> Vec<(i32, String, isize)> {
+    let procs = windows_enumerate_processes();
+    windows_enumerate_windows()
+        .into_iter()
+        .filter(|(pid, _, _)| {
+            procs
+                .iter()
+                .any(|p| p.pid == *pid as u32 && p.name.eq_ignore_ascii_case(exe))
+        })
+        .collect()
+}
+
+/// Windows: PID of the whitelisted browser process that owns a visible
+/// top-level window for `app` (as recorded in frames: "msedge.exe",
+/// "chrome.exe", "Google Chrome", ...). Chromium's windows belong to its main
+/// browser process, which is the one the UIA call-signal scan needs. -1 when
+/// `app` is not a whitelisted browser or has no visible window.
+pub(crate) fn resolve_browser_pid(app: &str) -> i32 {
+    let Some(exe) = crate::meeting_watcher::shared::windows_browser_exe_for_app(app) else {
+        return -1;
+    };
+    windows_for_exe(exe)
+        .first()
+        .map(|(pid, _, _)| *pid)
+        .unwrap_or(-1)
 }
 
 /// Enumerate visible windows belonging to a specific PID.
@@ -437,18 +469,47 @@ pub fn find_running_meeting_apps(
         }
     }
 
-    // Match browser URL patterns via window titles
-    let window_titles = windows_enumerate_window_titles();
+    // Match browser windows by page URL (address bar, read via UIA) and
+    // fall back to the window title when no URL could be read.
+    let windows_list = windows_enumerate_windows();
+    let window_titles: Vec<(i32, String)> = windows_list
+        .iter()
+        .map(|(pid, title, _)| (*pid, title.clone()))
+        .collect();
 
-    let browser_process_names: &[&str] = &[
-        "chrome.exe",
-        "msedge.exe",
-        "firefox.exe",
-        "brave.exe",
-        "arc.exe",
-        "opera.exe",
-        "vivaldi.exe",
-    ];
+    let browser_process_names: &[&str] =
+        crate::meeting_watcher::shared::WINDOWS_BROWSER_PROCESS_NAMES;
+
+    // Address-bar URL per whitelisted browser window, read once per scan
+    // (cached per window+title inside `browser_window_url`) and only when a
+    // profile has URL patterns. A total budget bounds the scan when many
+    // browser windows are open; windows past the budget keep title matching.
+    let any_url_patterns = profiles
+        .iter()
+        .any(|p| !p.app_identifiers.browser_url_patterns.is_empty());
+    let mut window_urls: std::collections::HashMap<isize, String> =
+        std::collections::HashMap::new();
+    if any_url_patterns {
+        let budget_start = Instant::now();
+        for (pid, title, hwnd) in &windows_list {
+            if budget_start.elapsed() > OMNIBOX_SCAN_BUDGET {
+                debug!(
+                    "meeting detector (windows): omnibox budget spent, title matching for the rest"
+                );
+                break;
+            }
+            let is_browser = process_map.iter().any(|p| {
+                p.pid == *pid as u32
+                    && crate::meeting_watcher::shared::is_windows_browser_exe(&p.name)
+            });
+            if !is_browser {
+                continue;
+            }
+            if let Some(url) = super::windows_omnibox::browser_window_url(*hwnd, title) {
+                window_urls.insert(*hwnd, url);
+            }
+        }
+    }
 
     // Per-scan diagnostic dump. Three slices so one log line tells us which
     // stage failed:
@@ -517,7 +578,7 @@ pub fn find_running_meeting_apps(
             continue;
         }
 
-        for (pid, title) in &window_titles {
+        for (pid, title, hwnd) in &windows_list {
             if seen_pids.contains(pid) {
                 continue;
             }
@@ -536,10 +597,34 @@ pub fn find_running_meeting_apps(
                 continue;
             }
 
-            // url_patterns are matched against the window TITLE on Windows (no
-            // per-tab URL available). Boundary matching still applies — it keeps
-            // a real meeting host in a title matching while closing the
-            // `daily.co` ⊂ `thedaily.com` substring leak.
+            // URL-first: when the address bar gave a page URL, only the URL
+            // decides (same rule as the DB / Mac paths, #4246): a meeting tab
+            // whose title doesn't look like a meeting still matches, and a
+            // page titled "Meet the team" on another site does not.
+            let page_url = window_urls.get(hwnd);
+            if let Some(url) = page_url {
+                if browser_window_matches_meeting(Some(url), Some(title), profile) {
+                    debug!(
+                        "meeting detector (windows): profile_idx={} MATCHED browser window pid={} proc={:?} by page url",
+                        idx,
+                        pid,
+                        proc_name.as_deref().unwrap_or("?"),
+                    );
+                    results.push(RunningMeetingApp {
+                        pid: *pid,
+                        app_name: proc_name.unwrap_or_default().to_string(),
+                        profile_index: idx,
+                        browser_url: Some(url.clone()),
+                    });
+                    seen_pids.insert(*pid);
+                    break;
+                }
+                continue;
+            }
+            // No URL read: url_patterns are matched against the window TITLE.
+            // Boundary matching still applies — it keeps a real meeting host in
+            // a title matching while closing the `daily.co` ⊂ `thedaily.com`
+            // substring leak.
             let url_match = profile
                 .app_identifiers
                 .browser_url_patterns
