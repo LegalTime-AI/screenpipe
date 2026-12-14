@@ -421,7 +421,7 @@ impl TreeWalkerPlatform for WindowsTreeWalker {
         // no UIA). See windows_office_docs.rs.
         let document_path = super::windows_office_docs::resolve_office_doc_path(
             &app_lower,
-            &window_name,
+            &doc_title_for(hwnd, &window_name),
         )
         .or_else(|| super::electron_docs::resolve_electron_doc_path(&app_name.to_lowercase()));
         // Focused-window frame normalized to the monitor's extent. Both
@@ -520,6 +520,28 @@ fn passive_snapshot(
         max_depth_reached: 0,
         window_bounds,
     }
+}
+
+/// Title used to name the document: the window's own title, or, when that is
+/// empty (Acrobat Reader focuses an untitled AVL_AVWindow inside its frame),
+/// the title of its root owner / root ancestor. Pure Win32, no UIA.
+fn doc_title_for(hwnd: HWND, window_name: &str) -> String {
+    if !window_name.trim().is_empty() {
+        return window_name.to_string();
+    }
+    use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GA_ROOT, GA_ROOTOWNER};
+    for flag in [GA_ROOTOWNER, GA_ROOT] {
+        let root = unsafe { GetAncestor(hwnd, flag) };
+        if root.0.is_null() || root == hwnd {
+            continue;
+        }
+        let mut buf = [0u16; 512];
+        let len = unsafe { GetWindowTextW(root, &mut buf) };
+        if len > 0 {
+            return String::from_utf16_lossy(&buf[..len as usize]);
+        }
+    }
+    String::new()
 }
 
 /// Monitor rectangle in screen coordinates (virtual desktop).
