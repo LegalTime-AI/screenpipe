@@ -930,6 +930,20 @@ fn a11y_content_is_thin(
         }
     }
 
+    // 1c. Windows document apps (Word, Acrobat, classic Outlook): their UIA
+    //     tree returns the ribbon but not the page body, so the body only
+    //     comes from OCR unless a Document node carried real text.
+    if cfg!(target_os = "windows") && is_windows_document_app(&snap.app_name) {
+        let has_document_text = snap
+            .nodes
+            .iter()
+            .any(|n| n.role == "Document" && !n.text.trim().is_empty());
+        if !has_document_text {
+            debug!("a11y_content_is_thin: Windows document app '{}'", snap.app_name);
+            return true;
+        }
+    }
+
     // 2. Content density heuristic
     // Chrome roles: buttons, menus, toolbars — UI controls, not document content
     const CHROME_ROLES: &[&str] = &[
@@ -948,6 +962,22 @@ fn a11y_content_is_thin(
         "AXIncrementor",
         "AXComboBox",
         "AXScrollBar",
+        // Windows UIA control type names (the Windows walker stores the UIA
+        // control type as the role), so the check works on Windows too.
+        "Button",
+        "SplitButton",
+        "MenuItem",
+        "MenuBar",
+        "Menu",
+        "ToolBar",
+        "Tab",
+        "TabItem",
+        "CheckBox",
+        "RadioButton",
+        "Slider",
+        "Spinner",
+        "ComboBox",
+        "ScrollBar",
     ];
 
     let mut content_chars: usize = 0;
@@ -983,6 +1013,16 @@ fn a11y_content_is_thin(
     }
 
     false
+}
+
+/// Windows apps whose document body is not in the UIA tree walk.
+fn is_windows_document_app(app_name: &str) -> bool {
+    let a = app_name.to_ascii_lowercase();
+    a.contains("winword")
+        || a.contains("acrobat")
+        || a.contains("acrord32")
+        || a == "outlook.exe"
+        || a == "outlook"
 }
 
 /// Sanitize PII from OCR text_json (a JSON string of bounding-box entries).
