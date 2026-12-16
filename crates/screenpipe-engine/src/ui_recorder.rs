@@ -127,6 +127,19 @@ fn click_context_merge_candidate(candidate: &InsertUiEvent, enrichment: &InsertU
         && compatible_text_context(&candidate.app_name, &enrichment.app_name)
         && compatible_text_context(&candidate.window_title, &enrichment.window_title)
         && click_enrichment_follows_candidate(candidate, enrichment)
+        && !is_next_click_of_multi_click(candidate, enrichment)
+}
+
+/// macOS now emits each click ONCE with its element context attached (the
+/// click is held until the AX lookup returns), so a context-carrying click can
+/// be a real click of its own. The second press of a double click lands on
+/// the same x/y within the merge window with a higher click_count — that is a
+/// new click, never an enrichment of the first.
+fn is_next_click_of_multi_click(candidate: &InsertUiEvent, enrichment: &InsertUiEvent) -> bool {
+    matches!(
+        (candidate.click_count, enrichment.click_count),
+        (Some(prev), Some(next)) if prev > 0 && next > prev
+    )
 }
 
 fn compatible_text_context(a: &Option<String>, b: &Option<String>) -> bool {
@@ -1472,6 +1485,24 @@ mod event_batch_tests {
         assert_eq!(
             merged.element_ancestors.as_deref(),
             Some(r#"[{"role":"AXWindow","name":"screenpipe"}]"#)
+        );
+    }
+
+    #[test]
+    fn double_click_second_press_with_context_is_its_own_row() {
+        let mut b = EventBatch::with_capacity(4);
+        let first = click_at(10, 20);
+        let ts = first.timestamp;
+        b.push(first, Some(1));
+
+        let mut second = click_at(10, 20);
+        second.timestamp = ts + ChronoDuration::milliseconds(60);
+        second.click_count = Some(2);
+        second.element_role = Some("AXButton".to_string());
+
+        assert!(
+            !b.try_merge_click_context(&second),
+            "second press of a double click must not merge into the first"
         );
     }
 

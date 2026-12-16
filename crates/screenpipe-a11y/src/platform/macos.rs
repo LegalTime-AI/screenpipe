@@ -299,7 +299,15 @@ impl UiRecorder {
                 let app_p = current_app.clone();
                 let window_p = current_window.clone();
                 threads.push(thread::spawn(move || {
-                    run_clipboard_poller(stop_p, tx_p, config_p, start_time, app_p, window_p);
+                    run_clipboard_poller(
+                        stop_p,
+                        tx_p,
+                        config_p,
+                        start_time,
+                        app_p,
+                        window_p,
+                        Arc::new(ClipboardSync::new()),
+                    );
                 }));
             }
         }
@@ -397,16 +405,35 @@ pub fn request_input_monitoring() -> bool {
 fn spawn_clipboard_worker_thread(
     current_app: Arc<ArcSwap<Option<String>>>,
     current_window: Arc<ArcSwap<Option<String>>>,
+    sync: Arc<ClipboardSync>,
 ) -> Sender<ClipboardRequest> {
     let (clipboard_tx, clipboard_rx) = bounded::<ClipboardRequest>(4);
     thread::Builder::new()
         .name("clipboard-capture".into())
         .spawn(move || {
             while let Ok(req) = clipboard_rx.recv() {
-                if req.delay_ms > 0 {
-                    std::thread::sleep(std::time::Duration::from_millis(req.delay_ms));
-                }
-                let content = if req.capture_content {
+                let changes_pasteboard = matches!(req.operation, 'c' | 'x');
+                // Copy / cut: wait (bounded) for the app to actually write the
+                // pasteboard, then claim that change so the change-count
+                // poller does not report the same copy a second time.
+                let changed = if changes_pasteboard {
+                    let before = sync.known_count().or_else(get_clipboard_change_count);
+                    let after = wait_for_pasteboard_change(
+                        before,
+                        CLIPBOARD_COPY_WAIT,
+                        get_clipboard_change_count,
+                    );
+                    if let Some(count) = after {
+                        sync.claim(count);
+                    }
+                    sync.tap_resolved();
+                    after.is_some()
+                } else {
+                    true
+                };
+                // A Cmd+C that copied nothing (no selection) still is a row,
+                // but never with stale clipboard text from an earlier copy.
+                let content = if req.capture_content && changed {
                     let _pool = cidre::objc::AutoreleasePoolPage::push();
                     get_clipboard().map(|s| {
                         let truncated = truncate(&s, 1000);
@@ -419,13 +446,17 @@ fn spawn_clipboard_worker_thread(
                 } else {
                     None
                 };
-                let event = clipboard_event(
+                let mut event = clipboard_event(
                     req.operation,
                     content,
                     req.start,
                     &current_app,
                     &current_window,
                 );
+                // The row is stamped with the key press, not with the moment
+                // the (bounded) pasteboard wait + read finished.
+                event.timestamp = req.timestamp;
+                event.relative_ms = req.relative_ms;
                 if let Err(err) = req.tx.try_send(event) {
                     debug!(?err, "clipboard worker dropped event");
                 }
@@ -433,6 +464,112 @@ fn spawn_clipboard_worker_thread(
         })
         .ok();
     clipboard_tx
+}
+
+/// How long a Cmd+C / Cmd+X row waits for the app to write the pasteboard.
+const CLIPBOARD_COPY_WAIT: Duration = Duration::from_millis(500);
+
+/// Poll `count` until it differs from `before` (bounded by `timeout`).
+/// Returns the new change count, or None when the pasteboard never changed
+/// (e.g. Cmd+C with nothing selected). Unknown `before` = treat the current
+/// count as the change.
+fn wait_for_pasteboard_change<F>(before: Option<i64>, timeout: Duration, count: F) -> Option<i64>
+where
+    F: Fn() -> Option<i64>,
+{
+    let deadline = Instant::now() + timeout;
+    loop {
+        let now = count();
+        match (before, now) {
+            (None, Some(c)) => return Some(c),
+            (Some(b), Some(c)) if c != b => return Some(c),
+            _ => {}
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Bookkeeping shared by the event-tap clipboard path and the change-count
+/// poller so ONE copy gesture is ONE row: a pasteboard change already reported
+/// by a tap copy/cut row is never reported again by the poller (1:1 QA
+/// 2026-12-16: one Cmd+C produced a 'c' row and a 'p' row). The poller still
+/// reports changes the tap did not see (menu Copy, right-click Copy, apps
+/// writing the pasteboard themselves).
+struct ClipboardSync {
+    /// Tap copy/cut requests the worker has not resolved yet. While > 0 the
+    /// poller holds off, so it never races the worker for the same change.
+    pending_tap: std::sync::atomic::AtomicUsize,
+    /// Change counts already reported by a tap copy/cut row (recent only).
+    claimed: Mutex<std::collections::VecDeque<i64>>,
+    /// Last pasteboard change count we know about (-1 = unknown).
+    last_known: std::sync::atomic::AtomicI64,
+}
+
+impl ClipboardSync {
+    fn new() -> Self {
+        Self {
+            pending_tap: std::sync::atomic::AtomicUsize::new(0),
+            claimed: Mutex::new(std::collections::VecDeque::new()),
+            last_known: std::sync::atomic::AtomicI64::new(-1),
+        }
+    }
+    fn known_count(&self) -> Option<i64> {
+        let v = self.last_known.load(Ordering::Acquire);
+        (v >= 0).then_some(v)
+    }
+    fn set_known(&self, count: i64) {
+        self.last_known.store(count, Ordering::Release);
+    }
+    fn tap_queued(&self) {
+        self.pending_tap.fetch_add(1, Ordering::AcqRel);
+    }
+    fn tap_resolved(&self) {
+        let _ = self
+            .pending_tap
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    }
+    fn claim(&self, count: i64) {
+        let mut c = self.claimed.lock();
+        c.push_back(count);
+        while c.len() > 32 {
+            c.pop_front();
+        }
+        drop(c);
+        self.set_known(count);
+    }
+    fn is_claimed(&self, count: i64) -> bool {
+        self.claimed.lock().contains(&count)
+    }
+}
+
+/// What the poller does with one change-count sample.
+#[derive(Debug, PartialEq, Eq)]
+enum PollStep {
+    /// A tap copy/cut is still being resolved — re-check next tick.
+    Wait,
+    /// No change since the last sample (or first sample: just seed).
+    Nothing,
+    /// Changed, but a tap copy/cut row already reported this change.
+    TapCovered,
+    /// Changed and nobody reported it: emit one 'p' row.
+    Report,
+}
+
+fn poll_step(sync: &ClipboardSync, last_seen: &mut Option<i64>, current: i64) -> PollStep {
+    if sync.pending_tap.load(Ordering::Acquire) > 0 {
+        return PollStep::Wait;
+    }
+    let prev = last_seen.replace(current);
+    sync.set_known(current);
+    match prev {
+        None => PollStep::Nothing,
+        Some(p) if p == current => PollStep::Nothing,
+        Some(_) if sync.is_claimed(current) => PollStep::TapCovered,
+        Some(_) => PollStep::Report,
+    }
 }
 
 fn clipboard_event(
@@ -491,10 +628,14 @@ fn run_clipboard_poller(
     start: Instant,
     current_app: Arc<ArcSwap<Option<String>>>,
     current_window: Arc<ArcSwap<Option<String>>>,
+    sync: Arc<ClipboardSync>,
 ) {
     // Seed with the current pasteboard generation so we don't fire an event for
     // pre-existing content copied before launching the recorder.
     let mut last_seen = get_clipboard_change_count();
+    if let Some(c) = last_seen {
+        sync.set_known(c);
+    }
     while !stop.load(Ordering::Acquire) {
         // Interruptible sleep: bounded by CLIPBOARD_STOP_CHECK_GRANULARITY_MS
         // so a stop signal mid-interval doesn't strand the thread for the
@@ -517,17 +658,9 @@ fn run_clipboard_poller(
         let Some(current) = get_clipboard_change_count() else {
             continue;
         };
-
-        if last_seen == Some(current) {
+        if poll_step(&sync, &mut last_seen, current) != PollStep::Report {
             continue;
         }
-
-        if last_seen.is_none() {
-            last_seen = Some(current);
-            continue;
-        }
-
-        last_seen = Some(current);
         debug!("clipboard change-count poller detected a pasteboard mutation");
         let content = if config.capture_clipboard_content {
             let _pool = cidre::objc::AutoreleasePoolPage::push();
@@ -567,23 +700,112 @@ fn get_clipboard_change_count() -> Option<i64> {
 // Event Tap Implementation
 // ============================================================================
 
-/// Request to capture element context for a click — processed by a
-/// dedicated worker thread instead of spawning a thread per click.
+/// A click held for its element context — processed by a dedicated worker
+/// thread instead of spawning a thread per click.
+///
+/// The click row itself travels with the request: the worker attaches the AX
+/// element (when the lookup is allowed and returns in time) and emits exactly
+/// ONE row per click, keeping the click's own timestamp, button and
+/// click_count. Before this, the tap emitted the bare click and the worker a
+/// second "context only" Click row (click_count 0), so every click could
+/// become two rows (1:1 QA 2026-12-16: 7 clicks -> 9 rows).
 struct ContextCaptureRequest {
+    click: UiEvent,
     x: f64,
     y: f64,
     config: UiCaptureConfig,
     app_pid: i32,
-    app_name: Option<String>,
-    window_title: Option<String>,
-    start: Instant,
+    /// When the tap queued the click. A click that waited longer than
+    /// [`CLICK_CONTEXT_MAX_WAIT`] in the queue is emitted without an AX
+    /// lookup, so a burst of clicks never delays rows indefinitely.
+    queued_at: Instant,
     tx: Sender<UiEvent>,
+}
+
+/// How long a click may wait in the context queue before it is emitted
+/// without element context. A single AX lookup is itself bounded by the 0.1 s
+/// messaging timeouts in `get_element_at_position`.
+const CLICK_CONTEXT_MAX_WAIT: Duration = Duration::from_millis(300);
+
+/// Worker body for one held click: attach element context when allowed, then
+/// emit the click row exactly once (even when the lookup is skipped or finds
+/// nothing — a click is never lost). `lookup` is the AX hit test (injected so
+/// tests can run without Accessibility).
+fn finish_held_click<L>(req: ContextCaptureRequest, lookup: L)
+where
+    L: FnOnce(f64, f64, &UiCaptureConfig, i32) -> Option<ElementContext>,
+{
+    let ContextCaptureRequest {
+        mut click,
+        x,
+        y,
+        config,
+        app_pid,
+        queued_at,
+        tx,
+    } = req;
+    if click_context_lookup_allowed(&click, &config, queued_at.elapsed()) {
+        click.element = lookup(x, y, &config, app_pid);
+    }
+    let _ = tx.try_send(click);
+}
+
+/// Excluded apps / ignored windows / private-browsing windows are never
+/// AX-inspected — parity with the tree walker's gating (their bare click row
+/// is filtered downstream by the same config). Clicks that waited too long
+/// skip the lookup too.
+fn click_context_lookup_allowed(click: &UiEvent, config: &UiCaptureConfig, waited: Duration) -> bool {
+    if waited > CLICK_CONTEXT_MAX_WAIT {
+        return false;
+    }
+    if let Some(app) = click.app_name.as_deref() {
+        if !config.should_capture_target(app, click.window_title.as_deref()) {
+            return false;
+        }
+    }
+    !click
+        .window_title
+        .as_deref()
+        .is_some_and(crate::incognito::is_title_private)
+}
+
+/// Route a click from the tap: held for element context when context capture
+/// is on, otherwise (or when the context queue is full / gone) emitted
+/// directly — never dropped, never doubled.
+fn dispatch_click(
+    click: UiEvent,
+    x: f64,
+    y: f64,
+    config: &UiCaptureConfig,
+    app_pid: i32,
+    context_tx: &Sender<ContextCaptureRequest>,
+    tx: &Sender<UiEvent>,
+) {
+    if !config.capture_context {
+        let _ = tx.try_send(click);
+        return;
+    }
+    let req = ContextCaptureRequest {
+        click,
+        x,
+        y,
+        config: config.clone(),
+        app_pid,
+        queued_at: Instant::now(),
+        tx: tx.clone(),
+    };
+    if let Err(err) = context_tx.try_send(req) {
+        let req = err.into_inner();
+        let _ = tx.try_send(req.click);
+    }
 }
 
 /// Clipboard capture request — processed by a dedicated worker thread.
 struct ClipboardRequest {
     operation: char,
-    delay_ms: u64,
+    /// When the Cmd+C/X/V key went down (the row's timestamp).
+    timestamp: chrono::DateTime<Utc>,
+    relative_ms: u64,
     capture_content: bool,
     apply_pii: bool,
     start: Instant,
@@ -626,6 +848,8 @@ struct TapState {
     /// Bounded channel for clipboard capture — avoids spawning a thread per
     /// Cmd+C/X/V and blocks the event tap with get_clipboard().
     clipboard_tx: Sender<ClipboardRequest>,
+    /// Shared with the clipboard worker + poller: one copy = one row.
+    clipboard_sync: Arc<ClipboardSync>,
 }
 
 struct TextBuffer {
@@ -838,58 +1062,24 @@ fn run_event_tap(
     thread::Builder::new()
         .name("ctx-capture".into())
         .spawn(move || {
+            // Runs until every sender is gone (TapState dropped at
+            // teardown); queued clicks are still drained and emitted.
             while let Ok(req) = context_rx.recv() {
-                // Excluded apps / ignored windows / private-browsing windows
-                // are never AX-inspected — parity with the tree walker's
-                // gating. The bare click row is filtered downstream by the
-                // same config; this stops the enriched element/ancestor
-                // context at the source so excluded surfaces never even get
-                // an AX round-trip.
-                if let Some(app) = req.app_name.as_deref() {
-                    if !req
-                        .config
-                        .should_capture_target(app, req.window_title.as_deref())
-                    {
-                        continue;
-                    }
-                }
-                if req
-                    .window_title
-                    .as_deref()
-                    .is_some_and(crate::incognito::is_title_private)
-                {
-                    continue;
-                }
-                if let Some(element) =
-                    get_element_at_position(req.x, req.y, &req.config, req.app_pid)
-                {
-                    let ctx_event = UiEvent {
-                        id: None,
-                        timestamp: Utc::now(),
-                        relative_ms: req.start.elapsed().as_millis() as u64,
-                        data: EventData::Click {
-                            x: req.x as i32,
-                            y: req.y as i32,
-                            button: 0,
-                            click_count: 0,
-                            modifiers: 0,
-                        },
-                        app_name: req.app_name,
-                        window_title: req.window_title,
-                        browser_url: None,
-                        element: Some(element),
-                        frame_id: None,
-                    };
-                    let _ = req.tx.try_send(ctx_event);
-                }
+                finish_held_click(req, get_element_at_position);
             }
         })
         .ok();
 
     // Single worker thread for clipboard capture — avoids spawning a thread per
     // Cmd+C/X and avoids blocking the event tap callback on Cmd+V.
-    let clipboard_tx = spawn_clipboard_worker_thread(current_app.clone(), current_window.clone());
+    let clipboard_sync = Arc::new(ClipboardSync::new());
+    let clipboard_tx = spawn_clipboard_worker_thread(
+        current_app.clone(),
+        current_window.clone(),
+        clipboard_sync.clone(),
+    );
     if config.capture_clipboard {
+        let poller_sync = clipboard_sync.clone();
         let poller_stop = stop.clone();
         let poller_tx = tx.clone();
         let poller_config = config.clone();
@@ -905,6 +1095,7 @@ fn run_event_tap(
                     start,
                     poller_app,
                     poller_window,
+                    poller_sync,
                 );
             })
             .ok();
@@ -925,6 +1116,7 @@ fn run_event_tap(
         activity_feed,
         context_tx,
         clipboard_tx,
+        clipboard_sync,
     }));
 
     let Some(mut installed) = InstalledTap::install(mask, tap_callback, state as *mut TapState)
@@ -1145,21 +1337,18 @@ extern "C" fn tap_callback(
             ui_event.app_name = app_name.clone();
             ui_event.window_title = window_title.clone();
 
-            let _ = state.tx.try_send(ui_event);
-
-            // Send context capture request to dedicated worker (non-blocking)
-            if state.config.capture_context {
-                let _ = state.context_tx.try_send(ContextCaptureRequest {
-                    x: loc.x,
-                    y: loc.y,
-                    config: state.config.clone(),
-                    app_pid,
-                    app_name: app_name.clone(),
-                    window_title: window_title.clone(),
-                    start: state.start,
-                    tx: state.tx.clone(),
-                });
-            }
+            // One row per click: held (non-blocking) by the context worker
+            // until its AX element lookup returns, then emitted with the
+            // element attached.
+            dispatch_click(
+                ui_event,
+                loc.x,
+                loc.y,
+                &state.config,
+                app_pid,
+                &state.context_tx,
+                &state.tx,
+            );
         }
 
         cg::EventType::MOUSE_MOVED
@@ -1225,24 +1414,48 @@ extern "C" fn tap_callback(
                         } else {
                             (None, None)
                         };
-                    // Coalesce: one row per gesture, not per 60-120 Hz tick —
-                    // this is what makes scroll capture cheap enough to default
-                    // on. `push` returns the PREVIOUS burst when this tick
-                    // starts a new one (target/app/window change, quiet gap,
-                    // max-age split); a quiet gap with no follow-up tick is
-                    // drained by the run loop below, same as the text buffer.
-                    let finished = state.scroll_buf.lock().push(
-                        target_pid,
-                        loc.x as i32,
-                        loc.y as i32,
-                        dx,
-                        dy,
-                        timestamp,
-                        t,
-                        scroll_app,
-                        scroll_window,
-                    );
-                    if let Some(f) = finished {
+                    // A discrete wheel notch (IsContinuous == 0) is one user
+                    // action: one row each, with its own timestamp and delta.
+                    // Continuous trackpad / momentum ticks (60-120 Hz)
+                    // coalesce into one row per gesture — that is what makes
+                    // scroll capture cheap enough to default on. `push`
+                    // returns the PREVIOUS burst when this tick starts a new
+                    // one (target/app/window change, direction flip, quiet
+                    // gap, max-age split); a quiet gap with no follow-up tick
+                    // is drained by the run loop below, same as the text
+                    // buffer.
+                    let continuous = event
+                        .field_i64(cg::EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS)
+                        != 0;
+                    let (finished, notch) = {
+                        let mut buf = state.scroll_buf.lock();
+                        if continuous {
+                            let f = buf.push(
+                                target_pid,
+                                loc.x as i32,
+                                loc.y as i32,
+                                dx,
+                                dy,
+                                timestamp,
+                                t,
+                                scroll_app,
+                                scroll_window,
+                            );
+                            (f, None)
+                        } else {
+                            buf.push_discrete(
+                                loc.x as i32,
+                                loc.y as i32,
+                                dx,
+                                dy,
+                                timestamp,
+                                t,
+                                scroll_app,
+                                scroll_window,
+                            )
+                        }
+                    };
+                    for f in finished.into_iter().chain(notch) {
                         let _ = state.tx.try_send(scroll_flush_to_event(f));
                     }
                 }
@@ -1267,21 +1480,30 @@ extern "C" fn tap_callback(
             // All routed to a single worker thread via bounded channel —
             // no thread spawning, no blocking the event tap callback.
             if mods.has_cmd() && !mods.has_ctrl() && state.config.capture_clipboard {
-                let (op, delay) = match keycode {
-                    KEY_C => (Some('c'), 50),
-                    KEY_X => (Some('x'), 50),
-                    KEY_V => (Some('v'), 0), // paste: clipboard already set, no delay needed
-                    _ => (None, 0),
+                let op = match keycode {
+                    KEY_C => Some('c'),
+                    KEY_X => Some('x'),
+                    KEY_V => Some('v'), // paste: clipboard already set
+                    _ => None,
                 };
                 if let Some(operation) = op {
-                    let _ = state.clipboard_tx.try_send(ClipboardRequest {
+                    let changes_pasteboard = operation != 'v';
+                    if changes_pasteboard {
+                        state.clipboard_sync.tap_queued();
+                    }
+                    let sent = state.clipboard_tx.try_send(ClipboardRequest {
                         operation,
-                        delay_ms: delay,
+                        timestamp,
+                        relative_ms: t,
                         capture_content: state.config.capture_clipboard_content,
                         apply_pii: state.config.apply_pii_removal,
                         start: state.start,
                         tx: state.tx.clone(),
                     });
+                    if sent.is_err() && changes_pasteboard {
+                        // Worker queue full: the poller will report it.
+                        state.clipboard_sync.tap_resolved();
+                    }
                 }
             }
 
@@ -2306,8 +2528,7 @@ fn get_clipboard() -> Option<String> {
     #[cfg(not(test))]
     {
         if !clipboard_main_queue_available() {
-            warn!("clipboard capture: main queue is not serviced; skipping clipboard contents");
-            return None;
+            return read_pasteboard_off_main();
         }
         let dir = screenpipe_core::paths::default_screenpipe_data_dir();
         let inflight = dir.join(CLIPBOARD_INFLIGHT_FILE);
@@ -2323,12 +2544,50 @@ fn get_clipboard() -> Option<String> {
                 warn!(
                     timeout_secs = CLIPBOARD_MAIN_QUEUE_TIMEOUT.as_secs(),
                     "clipboard capture: main-queue dispatch timed out — \
-                     disabling clipboard contents for this session"
+                     reading the pasteboard on the clipboard thread from now on"
                 );
                 None
             }
         }
     }
+}
+
+/// Serializes off-main pasteboard reads (clipboard worker + poller), so our
+/// own threads never read concurrently.
+#[cfg(not(test))]
+static CLIPBOARD_OFF_MAIN_LOCK: Mutex<()> = parking_lot::const_mutex(());
+#[cfg(not(test))]
+static CLIPBOARD_OFF_MAIN_LOGGED: std::sync::Once = std::sync::Once::new();
+
+/// Read the pasteboard on the calling (dedicated clipboard) thread when the
+/// GCD main queue is not serviced — the headless engine binary (`#[tokio::main]`
+/// parks the main thread), where the main-queue hop can never run and copy
+/// rows used to carry no text at all (1:1 QA 2026-12-16).
+///
+/// The off-main read reopens the AppKit type-cache race described above
+/// (another app mutating the pasteboard mid-read), so it keeps the same
+/// dead-man switch: the inflight marker is written before the read and removed
+/// after; if the process dies mid-read, the next launch finds the marker and
+/// disables clipboard contents for that session (`check_clipboard_crash_marker`).
+/// Reads are serialized and happen only on a copy/cut/paste row or a detected
+/// pasteboard change, never on a timer.
+#[cfg(not(test))]
+fn read_pasteboard_off_main() -> Option<String> {
+    CLIPBOARD_OFF_MAIN_LOGGED.call_once(|| {
+        tracing::info!(
+            "clipboard capture: main queue is not serviced; reading the \
+             pasteboard on the clipboard thread (crash marker armed)"
+        );
+    });
+    let _guard = CLIPBOARD_OFF_MAIN_LOCK.lock();
+    let inflight = screenpipe_core::paths::default_screenpipe_data_dir().join(CLIPBOARD_INFLIGHT_FILE);
+    let _ = std::fs::write(&inflight, std::process::id().to_string());
+    let text = {
+        let _pool = cidre::objc::AutoreleasePoolPage::push();
+        read_pasteboard()
+    };
+    let _ = std::fs::remove_file(&inflight);
+    text
 }
 
 fn read_pasteboard() -> Option<String> {
@@ -2736,6 +2995,166 @@ extern "C" fn activity_only_callback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- 1:1 input rows (QA 2026-12-16) ----
+
+    fn held_click(app: &str, title: &str, config: &UiCaptureConfig, tx: &Sender<UiEvent>) -> ContextCaptureRequest {
+        let mut click = UiEvent::click(Utc::now(), 7, 10, 20, 0, 2, 0);
+        click.app_name = Some(app.to_string());
+        click.window_title = Some(title.to_string());
+        ContextCaptureRequest {
+            click,
+            x: 10.0,
+            y: 20.0,
+            config: config.clone(),
+            app_pid: 42,
+            queued_at: Instant::now(),
+            tx: tx.clone(),
+        }
+    }
+
+    fn fake_element() -> ElementContext {
+        serde_json::from_str(r#"{"role":"AXButton","name":"Save"}"#).unwrap()
+    }
+
+    fn drain(rx: &Receiver<UiEvent>) -> Vec<UiEvent> {
+        rx.try_iter().collect()
+    }
+
+    #[test]
+    fn held_click_emits_one_row_with_element_and_original_fields() {
+        let (tx, rx) = bounded(8);
+        let config = UiCaptureConfig::new();
+        let req = held_click("TextEdit", "Untitled", &config, &tx);
+        let ts = req.click.timestamp;
+        finish_held_click(req, |x, y, _, pid| {
+            assert_eq!((x, y, pid), (10.0, 20.0, 42));
+            Some(fake_element())
+        });
+        let rows = drain(&rx);
+        assert_eq!(rows.len(), 1, "exactly one row per click");
+        let r = &rows[0];
+        assert_eq!(r.timestamp, ts, "keeps the click's own timestamp");
+        assert_eq!(r.relative_ms, 7);
+        assert!(matches!(r.data, EventData::Click { click_count: 2, button: 0, .. }));
+        assert_eq!(r.element.as_ref().map(|e| e.role.as_str()), Some("AXButton"));
+    }
+
+    #[test]
+    fn held_click_without_element_is_still_emitted_once() {
+        let (tx, rx) = bounded(8);
+        let config = UiCaptureConfig::new();
+        finish_held_click(held_click("TextEdit", "Untitled", &config, &tx), |_, _, _, _| None);
+        let rows = drain(&rx);
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].element.is_none());
+    }
+
+    #[test]
+    fn excluded_and_private_windows_get_no_ax_lookup_but_keep_their_row() {
+        let (tx, rx) = bounded(8);
+        // default() (patterns not compiled yet) so excluded_apps is resolved lazily
+        let config = UiCaptureConfig {
+            excluded_apps: vec!["secretapp".to_string()],
+            ..Default::default()
+        };
+        assert!(!config.should_capture_app("SecretApp"));
+        let lookup_never = |_: f64, _: f64, _: &UiCaptureConfig, _: i32| -> Option<ElementContext> {
+            panic!("AX lookup must not run for excluded/private windows")
+        };
+        finish_held_click(held_click("SecretApp", "Vault", &config, &tx), lookup_never);
+        finish_held_click(
+            held_click("Safari", "Research notes — Private Browsing", &config, &tx),
+            lookup_never,
+        );
+        let rows = drain(&rx);
+        assert_eq!(rows.len(), 2, "rows still emitted (filtered downstream as before)");
+        assert!(rows.iter().all(|r| r.element.is_none()));
+    }
+
+    #[test]
+    fn click_waiting_past_the_bound_skips_the_lookup() {
+        let config = UiCaptureConfig::new();
+        let click = UiEvent::click(Utc::now(), 0, 1, 1, 0, 1, 0);
+        assert!(click_context_lookup_allowed(&click, &config, Duration::from_millis(10)));
+        assert!(!click_context_lookup_allowed(
+            &click,
+            &config,
+            CLICK_CONTEXT_MAX_WAIT + Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn dispatch_click_never_drops_or_doubles() {
+        let (tx, rx) = bounded(8);
+        let mut config = UiCaptureConfig::new();
+        let click = || UiEvent::click(Utc::now(), 0, 1, 1, 0, 1, 0);
+
+        // context on: held, nothing emitted directly
+        config.capture_context = true;
+        let (ctx_tx, ctx_rx) = bounded::<ContextCaptureRequest>(1);
+        dispatch_click(click(), 1.0, 1.0, &config, 1, &ctx_tx, &tx);
+        assert_eq!(drain(&rx).len(), 0);
+        assert_eq!(ctx_rx.len(), 1);
+        // queue full: emitted directly, not lost
+        dispatch_click(click(), 1.0, 1.0, &config, 1, &ctx_tx, &tx);
+        assert_eq!(drain(&rx).len(), 1);
+        // worker finishes the held one: total 2 rows for 2 clicks
+        finish_held_click(ctx_rx.try_recv().unwrap(), |_, _, _, _| None);
+        assert_eq!(drain(&rx).len(), 1);
+
+        // context off: straight through
+        config.capture_context = false;
+        dispatch_click(click(), 1.0, 1.0, &config, 1, &ctx_tx, &tx);
+        assert_eq!(drain(&rx).len(), 1);
+        assert_eq!(ctx_rx.len(), 0);
+    }
+
+    #[test]
+    fn poller_skips_changes_a_tap_copy_already_reported() {
+        let sync = ClipboardSync::new();
+        let mut last = None;
+        assert_eq!(poll_step(&sync, &mut last, 10), PollStep::Nothing, "seed");
+        // Cmd+C pressed: worker pending -> poller waits, does not advance
+        sync.tap_queued();
+        assert_eq!(poll_step(&sync, &mut last, 11), PollStep::Wait);
+        assert_eq!(last, Some(10));
+        // worker saw the change and claimed it
+        sync.claim(11);
+        sync.tap_resolved();
+        assert_eq!(poll_step(&sync, &mut last, 11), PollStep::TapCovered);
+        assert_eq!(poll_step(&sync, &mut last, 11), PollStep::Nothing);
+        // a menu Copy (no key event) is still reported, once
+        assert_eq!(poll_step(&sync, &mut last, 12), PollStep::Report);
+        assert_eq!(poll_step(&sync, &mut last, 12), PollStep::Nothing);
+        assert_eq!(sync.known_count(), Some(12));
+    }
+
+    #[test]
+    fn tap_resolved_never_underflows() {
+        let sync = ClipboardSync::new();
+        sync.tap_resolved();
+        assert_eq!(sync.pending_tap.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn copy_waits_for_the_app_to_write_the_pasteboard() {
+        use std::sync::atomic::AtomicI64;
+        let counter = AtomicI64::new(5);
+        let started = Instant::now();
+        let got = wait_for_pasteboard_change(Some(5), Duration::from_millis(500), || {
+            if started.elapsed() > Duration::from_millis(40) {
+                counter.store(6, Ordering::SeqCst);
+            }
+            Some(counter.load(Ordering::SeqCst))
+        });
+        assert_eq!(got, Some(6));
+        // nothing selected: the pasteboard never changes -> None (no stale text)
+        let none = wait_for_pasteboard_change(Some(5), Duration::from_millis(30), || Some(5));
+        assert_eq!(none, None);
+        // unknown baseline: current count is the change
+        assert_eq!(wait_for_pasteboard_change(None, Duration::ZERO, || Some(9)), Some(9));
+    }
 
     #[test]
     fn test_permission_check() {
