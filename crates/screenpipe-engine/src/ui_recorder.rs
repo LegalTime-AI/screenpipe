@@ -1225,6 +1225,11 @@ fn capture_trigger_kind_with_ignored(
         screenpipe_db::UiEventType::Scroll => None,
         // Key events fire a KeyPress trigger even when privacy settings
         // suppress storing the key row.
+        // Plain key presses (key name in text_content: typed characters,
+        // Space, Enter, Backspace, Tab) never trigger: the aggregated Text
+        // row already yields one TypingPause per burst, and a trigger per
+        // keystroke would change capture cadence.
+        screenpipe_db::UiEventType::Key if db_event.text_content.is_some() => None,
         screenpipe_db::UiEventType::Key => Some(CaptureTrigger::KeyPress),
         // Move/Idle never trigger.
         _ => None,
@@ -1734,6 +1739,15 @@ mod capture_trigger_kind_tests {
     fn key_event_triggers_even_when_legacy_gate_off() {
         let result = capture_trigger_kind(&evt(UiEventType::Key), &[], gates(false, true));
         assert!(matches!(result, Some(CaptureTrigger::KeyPress)));
+    }
+
+    #[test]
+    fn plain_key_row_never_triggers_a_capture() {
+        let mut e = evt(UiEventType::Key);
+        e.text_content = Some("a".to_string());
+        assert!(capture_trigger_kind(&e, &[], gates(true, true)).is_none());
+        e.text_content = Some("Enter".to_string());
+        assert!(capture_trigger_kind(&e, &[], gates(true, true)).is_none());
     }
 
     #[test]
