@@ -108,6 +108,13 @@ impl ModelDownloader {
             return Ok(path);
         }
 
+        // LegalTime: a model shipped inside the engine is written from the binary, never downloaded.
+        if crate::bundled_models::write_if_bundled(&self.filename, &path).await? {
+            let mut cached = self.model_path_lock.lock().await;
+            *cached = Some(path.clone());
+            return Ok(path);
+        }
+
         // Try to start download with atomic flag
         let started_download = self
             .downloading_flag

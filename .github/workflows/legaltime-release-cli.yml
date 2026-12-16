@@ -170,9 +170,9 @@ jobs:
             # Fix i8mm build error - force M1 compatible architecture.
             export CFLAGS="-mcpu=apple-m1 -U__ARM_FEATURE_MATMUL_INT8"
             export CXXFLAGS="-mcpu=apple-m1 -U__ARM_FEATURE_MATMUL_INT8"
-            cargo build --release -p screenpipe-engine --bin screenpipe --features metal,parakeet-mlx,rfdetr-mlx,redact-onnx-coreml --target ${{ matrix.target }}
+            cargo build --release -p screenpipe-engine --bin screenpipe --no-default-features --features metal,redact-onnx-coreml --target ${{ matrix.target }}
           else
-            cargo build --release -p screenpipe-engine --bin screenpipe --features metal,redact-onnx-coreml --target ${{ matrix.target }}
+            cargo build --release -p screenpipe-engine --bin screenpipe --no-default-features --features metal,redact-onnx-coreml --target ${{ matrix.target }}
           fi
 
       # Stage into the repo's own npm platform-package dir so `npm pack`
@@ -185,11 +185,8 @@ jobs:
           cp "target/${{ matrix.target }}/release/screenpipe" "$PKG_DIR/bin/"
           chmod +x "$PKG_DIR/bin/screenpipe"
           if [[ "${{ matrix.target }}" == "aarch64-apple-darwin" ]]; then
-            # mlx.metallib must sit next to the binary (MLX searches there at
-            # runtime; CI cmake builds in JIT mode so it isn't compiled here).
-            curl -L -f -o "$PKG_DIR/bin/mlx.metallib" \
-              "https://github.com/screenpipe/screenpipe/releases/download/mlx-metallib-v0.2.0/mlx.metallib"
-            test -s "$PKG_DIR/bin/mlx.metallib"
+            # LegalTime 2026-12-14: no mlx.metallib (parakeet-mlx and rfdetr-mlx are not built).
+            :
           else
             # Intel builds use ONNX Runtime dynamically. Stage its immutable
             # Homebrew bottle dylib beside the binary, matching upstream's
@@ -235,7 +232,7 @@ jobs:
           tar -tzf "cli-${{ matrix.npm_target }}-$VERSION.tgz" | sort
           REQUIRED=(package/bin/screenpipe package/package.json)
           if [[ "${{ matrix.target }}" == "aarch64-apple-darwin" ]]; then
-            REQUIRED+=(package/bin/mlx.metallib)
+            : # no mlx.metallib
           else
             REQUIRED+=(package/bin/libonnxruntime.dylib)
           fi
@@ -308,15 +305,7 @@ jobs:
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
 
-      # Verbatim from release-cli.yml:330-335. Downloads OpenBLAS-0.3.31 and
-      # flattens it to src-tauri/openblas (bin/libopenblas.dll for the package,
-      # lib/libopenblas.lib for the link) — see scripts/setup_openblas.js.
-      - name: Setup OpenBLAS
-        shell: pwsh
-        run: |
-          cd apps/screenpipe-app-tauri
-          bun scripts/setup_openblas.js
-          "OPENBLAS_PATH=${{ github.workspace }}/apps/screenpipe-app-tauri/src-tauri/openblas" | Out-File -FilePath $env:GITHUB_ENV -Append
+      # LegalTime 2026-12-14: no OpenBLAS (only qwen3-asr used it; not built).
 
       # Verbatim from release-cli.yml:337-346.
       - name: Shorten target dir to avoid MAX_PATH
@@ -371,11 +360,10 @@ jobs:
           # onnxruntime_common.lib + the static _deps tree the dynamic MS prebuilt
           # doesn't ship -> "ort-sys could not link". The MS zip staged above still
           # provides the runtime DLL.
-          OPENBLAS_PATH: ${{ github.workspace }}/apps/screenpipe-app-tauri/src-tauri/openblas
           # Use prebuilt NASM objects on Windows: https://aws.github.io/aws-lc-rs/requirements/windows.html#prebuilt-nasm-objects
           AWS_LC_SYS_PREBUILT_NASM: "1"
         run: |
-          cargo build --release -p screenpipe-engine --bin screenpipe --features directml,redact-onnx-directml --target x86_64-pc-windows-msvc
+          cargo build --release -p screenpipe-engine --bin screenpipe --no-default-features --features directml,redact-onnx-directml --target x86_64-pc-windows-msvc
 
       # DLL staging mirrors release-cli.yml:444-481 (onnxruntime fallback chain,
       # OpenBLAS DLLs, hard-failing VC++ runtime trio), staged straight into the
@@ -392,11 +380,6 @@ jobs:
             $ortDll = "apps/screenpipe-app-tauri/src-tauri/onnxruntime-win-x64-1.24.2/lib/onnxruntime.dll"
           }
           Copy-Item $ortDll "$pkgDir/bin/"
-          # OpenBLAS DLL(s) for qwen3-asr (libopenblas.dll)
-          $openblasBin = "apps/screenpipe-app-tauri/src-tauri/openblas/bin"
-          if (Test-Path $openblasBin) {
-            Copy-Item "$openblasBin/*.dll" "$pkgDir/bin/" -Force
-          }
           # VC++ runtime DLLs required by onnxruntime.dll (dynamic CRT). A missing
           # one causes STATUS_DLL_INIT_FAILED (0xC0000142) on machines without the
           # VC++ redistributable, so hard-fail rather than ship incomplete.
@@ -417,10 +400,6 @@ jobs:
               Write-Host "::error::$f missing from package bin/ after staging"
               exit 1
             }
-          }
-          if (!(Get-ChildItem "$pkgDir/bin" -Filter "*openblas*.dll")) {
-            Write-Host "::error::no OpenBLAS DLL staged into package bin/"
-            exit 1
           }
           Copy-Item "LICENSE.md" "$pkgDir/LICENSE.md"
           Get-ChildItem "$pkgDir/bin"

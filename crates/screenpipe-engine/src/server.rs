@@ -314,6 +314,49 @@ fn is_allowed_local_origin(origin: &axum::http::HeaderValue) -> bool {
     )
 }
 
+/// LegalTime: when set (the `record` command), the local API answers only the
+/// routes the LegalTime desktop app and the engine itself call; every other
+/// route (raw SQL, deletes, browser eval, chat proxy, pipes, sync, vault...)
+/// returns 404. Unit/integration tests build the router without it.
+/// `LEGALTIME_FULL_LOCAL_API=1` restores the full API for local debugging.
+static LEGALTIME_ROUTE_ALLOWLIST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub fn enable_legaltime_route_allowlist() {
+    if std::env::var_os("LEGALTIME_FULL_LOCAL_API").is_some() {
+        tracing::warn!("LEGALTIME_FULL_LOCAL_API set: full local API enabled");
+        return;
+    }
+    LEGALTIME_ROUTE_ALLOWLIST.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Routes LegalTime uses: the app's health checks and reads, the post-call
+/// transcriber, and the engine's own retention self-call.
+pub fn is_legaltime_allowed_route(method: &axum::http::Method, path: &str) -> bool {
+    use axum::http::Method;
+    let read = method == Method::GET || method == Method::HEAD;
+    match path {
+        "/health" | "/search" | "/activity-summary" | "/retention/status" => read,
+        "/audio/retranscribe" | "/retention/configure" => method == Method::POST,
+        _ => false,
+    }
+}
+
+async fn legaltime_route_allowlist(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if !LEGALTIME_ROUTE_ALLOWLIST.load(std::sync::atomic::Ordering::Relaxed)
+        || is_legaltime_allowed_route(req.method(), req.uri().path())
+    {
+        return next.run(req).await;
+    }
+    axum::response::Response::builder()
+        .status(axum::http::StatusCode::NOT_FOUND)
+        .body(axum::body::Body::from("not found"))
+        .unwrap()
+}
+
 fn is_api_auth_exempt_path(path: &str) -> bool {
     path == "/health"
         || path == "/ws/health"
@@ -1278,6 +1321,7 @@ impl SCServer {
                 )
             })
             .layer(cors)
+            .layer(axum::middleware::from_fn(legaltime_route_allowlist))
             .layer(TraceLayer::new_for_http().make_span_with(DefaultMakeSpan::default()))
     }
 }
@@ -1338,6 +1382,31 @@ mod tests {
         ] {
             let origin = HeaderValue::from_static(origin);
             assert!(!is_allowed_local_origin(&origin));
+        }
+    }
+
+    #[test]
+    fn legaltime_allowlist_keeps_only_used_routes() {
+        use axum::http::Method;
+        use super::is_legaltime_allowed_route as ok;
+        assert!(ok(&Method::GET, "/health"));
+        assert!(ok(&Method::GET, "/search"));
+        assert!(ok(&Method::GET, "/activity-summary"));
+        assert!(ok(&Method::POST, "/audio/retranscribe"));
+        assert!(ok(&Method::POST, "/retention/configure"));
+        for (m, p) in [
+            (Method::POST, "/raw_sql"),
+            (Method::GET, "/raw_sql"),
+            (Method::POST, "/data/delete-range"),
+            (Method::POST, "/browser/eval"),
+            (Method::POST, "/v1/chat/completions"),
+            (Method::GET, "/frames/1"),
+            (Method::GET, "/elements"),
+            (Method::GET, "/ws/events"),
+            (Method::POST, "/search"),
+            (Method::GET, "/audio/retranscribe"),
+        ] {
+            assert!(!ok(&m, p), "{m} {p} must be blocked");
         }
     }
 
