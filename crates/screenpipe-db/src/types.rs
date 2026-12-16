@@ -727,6 +727,14 @@ pub struct UiElementContext {
 }
 
 /// A UI input event stored in the database
+
+/// SQL condition excluding plain key-press rows from `ui_events` reads: one
+/// `key` row per typed character / Space / Enter / Backspace / Tab, told apart
+/// from shortcut and special-key rows by a non-NULL `text_content`. Those
+/// rows serve direct database readers (the desktop's input tap); the search
+/// API and its counts keep returning what they did before them.
+pub const NOT_PLAIN_KEY_ROW: &str = "NOT (event_type = 'key' AND text_content IS NOT NULL)";
+
 #[derive(OaSchema, Debug, Clone, Serialize, Deserialize)]
 pub struct UiEventRecord {
     pub id: i64,

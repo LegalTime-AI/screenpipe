@@ -1897,8 +1897,9 @@ impl DatabaseManager {
                 return Ok(count as usize);
             }
             ContentType::Input => {
-                // Count ui_events using parameterized LIKE queries
-                let mut conditions = Vec::new();
+                // Count ui_events using parameterized LIKE queries. Plain
+                // key-press rows are not counted (same as the row search).
+                let mut conditions = vec![crate::types::NOT_PLAIN_KEY_ROW.to_string()];
                 let mut bind_values: Vec<String> = Vec::new();
 
                 if input_context_only {
