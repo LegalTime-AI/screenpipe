@@ -1295,6 +1295,7 @@ extern "C" fn tap_callback(
                         data: EventData::Key {
                             key_code: keycode,
                             modifiers: mods.0,
+                            key: None,
                         },
                         app_name,
                         window_title,
@@ -1314,6 +1315,28 @@ extern "C" fn tap_callback(
                     if let Some(mut buf) = state.text_buf.try_lock() {
                         buf.push(c);
                     }
+                    // Plus one key row per plain key press, with this event's
+                    // own timestamp; the text aggregation above is unchanged.
+                    // Password fields: macOS Secure Event Input withholds key
+                    // events from event taps, so none reach this point.
+                    if state.config.capture_keystrokes {
+                        let event = UiEvent {
+                            id: None,
+                            timestamp,
+                            relative_ms: t,
+                            data: EventData::Key {
+                                key_code: keycode,
+                                modifiers: mods.0,
+                                key: Some(plain_key_name(c)),
+                            },
+                            app_name,
+                            window_title,
+                            browser_url: None,
+                            element: None,
+                            frame_id: None,
+                        };
+                        let _ = state.tx.try_send(event);
+                    }
                 } else if state.config.capture_keystrokes {
                     // Unknown key, record as key event
                     let event = UiEvent {
@@ -1323,6 +1346,7 @@ extern "C" fn tap_callback(
                         data: EventData::Key {
                             key_code: keycode,
                             modifiers: mods.0,
+                            key: None,
                         },
                         app_name,
                         window_title,
@@ -1340,6 +1364,7 @@ extern "C" fn tap_callback(
                     data: EventData::Key {
                         key_code: keycode,
                         modifiers: mods.0,
+                        key: None,
                     },
                     app_name,
                     window_title,
@@ -2332,6 +2357,18 @@ fn truncate(s: &str, max: usize) -> String {
 // ============================================================================
 // Keycode Mapping
 // ============================================================================
+
+/// Key-row name for a plain key press: "Space", "Enter", "Backspace", "Tab",
+/// otherwise the character typed (same contract as Windows).
+fn plain_key_name(c: char) -> String {
+    match c {
+        ' ' => "Space".to_string(),
+        '\n' | '\r' => "Enter".to_string(),
+        '\x08' | '\x7f' => "Backspace".to_string(),
+        '\t' => "Tab".to_string(),
+        _ => c.to_string(),
+    }
+}
 
 fn keycode_to_char(keycode: u16, mods: Modifiers) -> Option<char> {
     // macOS 26.5 asserts if Text Input Source APIs are called from the event-tap thread.

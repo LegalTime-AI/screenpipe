@@ -672,9 +672,21 @@ impl UiaContext {
 
     /// Convert a UIA element to ElementContext
     fn element_to_context(&self, element: &IUIAutomationElement) -> ElementContext {
-        let role = self.get_control_type_name(element);
+        // UIA IsPassword (cached): surface it as role "PasswordBox" so every
+        // reader's password-field guard (config.is_password_field, the
+        // desktop's /password/ role test) applies, and never keep its value.
+        let is_password = self.get_cached_bool_opt(element, UIA_IsPasswordPropertyId) == Some(true);
+        let role = if is_password {
+            "PasswordBox".to_string()
+        } else {
+            self.get_control_type_name(element)
+        };
         let name = self.get_cached_string(element, UIA_NamePropertyId);
-        let value = self.get_cached_string(element, UIA_ValueValuePropertyId);
+        let value = if is_password {
+            None
+        } else {
+            self.get_cached_string(element, UIA_ValueValuePropertyId)
+        };
         let automation_id = self.get_cached_string(element, UIA_AutomationIdPropertyId);
         let bounds = self.get_cached_bounds(element);
 

@@ -74,13 +74,22 @@ pub enum EventData {
         delta_y: i16,
     },
 
-    /// Key press (for shortcuts/special keys)
+    /// Key press. Shortcuts and special keys carry only `key_code` +
+    /// `modifiers`; plain key presses that also feed the aggregated `Text`
+    /// row (printable characters, Space, Enter, Backspace, Tab) carry `key`
+    /// too: the typed character, or "Space" / "Enter" / "Backspace" / "Tab".
+    /// In a password field a printable key is `key_code` 0 + key "[char]"
+    /// (key class only, never the character or the virtual key).
     #[serde(rename = "key")]
     Key {
         /// Platform-specific keycode
         key_code: u16,
         /// Modifier keys packed
         modifiers: u8,
+        /// Plain key press name/character (stored in `ui_events.text_content`).
+        /// `None` for shortcut / special-key rows (unchanged).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
     },
 
     /// Aggregated text input
@@ -802,6 +811,7 @@ impl UiEvent {
             EventData::Key {
                 key_code,
                 modifiers,
+                key,
             } => (
                 UiEventType::Key,
                 None,
@@ -812,7 +822,7 @@ impl UiEvent {
                 None,
                 Some(*key_code),
                 Some(*modifiers),
-                None,
+                key.clone(),
                 None,
             ),
             EventData::Text { content, .. } => (
