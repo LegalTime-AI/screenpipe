@@ -464,10 +464,22 @@ enum RawInput {
 /// notch's worth, the remainder when the gesture pauses.
 const WHEEL_DELTA: i32 = 120;
 
-/// How long a plain key press waits for a requested focus refresh (or a browser
-/// window's Incognito check) before it is written anyway. Keys are only held after a
-/// Tab / Enter / click / window change, on the worker thread (never the hook path).
-const KEY_FOCUS_WAIT_MS: u64 = 750;
+/// How long a plain key press waits for a verified focus snapshot (or a browser
+/// window's Incognito check). When the wait runs out the key is written as a key class
+/// only, with no character anywhere (fail closed): a password must never land in stored
+/// text because focus information arrived late. Keys are only held after a Tab / Enter /
+/// click / window change or on a stale snapshot, on the worker thread (never the hook path).
+const KEY_FOCUS_WAIT_MS: u64 = 1500;
+
+/// The low-level hook sees Tab / Enter / a click BEFORE the target app handles it, and
+/// Chrome publishes the new focused element (and its password flag) later still. A
+/// snapshot taken right after such a trigger shows the OLD field. Keys typed after a
+/// trigger therefore wait for a snapshot requested at least this long after it.
+const FOCUS_SETTLE_MS: u64 = 400;
+
+/// A focus snapshot older than this is not trusted for a new key press: focus can move
+/// without any Tab / click we saw (autofocus, script, accessibility tools).
+const FOCUS_MAX_AGE_MS: u64 = 500;
 
 /// How long a click waits for its precise element (ElementFromPoint) before it is
 /// written with the last focused element instead.
@@ -488,6 +500,9 @@ struct PendingKey {
     window_title: Option<String>,
     hwnd: isize,
     epoch: u64,
+    /// The key needs a snapshot requested no earlier than this (a focus trigger was
+    /// seen less than FOCUS_SETTLE_MS before it); the request is made when it passes.
+    settle_until: Option<Instant>,
     queued_at: Instant,
 }
 
@@ -1082,6 +1097,10 @@ struct InputWorker {
     click_queue: Arc<Mutex<Vec<ClickElementRequest>>>,
     focused_element: Arc<Mutex<Option<ElementContext>>>,
     focus_sync: Arc<FocusSync>,
+    /// Last Tab / Enter / click / foreground change (focus may have moved).
+    last_focus_trigger: Option<Instant>,
+    /// When a focus snapshot was last requested.
+    last_focus_request: Option<Instant>,
     text_buf: String,
     /// App / window the buffered text was typed in (the text row carries them).
     text_app: Option<String>,
@@ -1160,9 +1179,45 @@ impl InputWorker {
     fn note_foreground(&mut self, hwnd: isize) -> u64 {
         if hwnd != self.last_fg {
             self.last_fg = hwnd;
-            return self.focus_sync.request();
+            return self.trigger_focus();
         }
         self.focus_sync.current()
+    }
+
+    /// Ask the UIA thread for a fresh focus snapshot; returns the epoch to wait for.
+    fn request_focus(&mut self) -> u64 {
+        self.last_focus_request = Some(Instant::now());
+        self.focus_sync.request()
+    }
+
+    /// Focus may have moved (Tab, Enter, click, foreground change): ask for a snapshot
+    /// now and remember the trigger so later keys wait for a SETTLED snapshot (the one
+    /// taken now usually still shows the old field).
+    fn trigger_focus(&mut self) -> u64 {
+        self.last_focus_trigger = Some(Instant::now());
+        self.request_focus()
+    }
+
+    /// The snapshot a key typed now must wait for: the current epoch, plus (during the
+    /// settle window after a trigger) a deadline after which a new snapshot is
+    /// requested; a stale snapshot is refreshed right away.
+    fn key_focus_requirement(&mut self, epoch_now: u64) -> (u64, Option<Instant>) {
+        if self.focus_sync.uia_thread_id.load(Ordering::Acquire) == 0 {
+            return (epoch_now, None);
+        }
+        if let Some(t) = self.last_focus_trigger {
+            let until = t + Duration::from_millis(FOCUS_SETTLE_MS);
+            if Instant::now() < until {
+                return (epoch_now, Some(until));
+            }
+        }
+        let stale = self
+            .last_focus_request
+            .map_or(true, |r| r.elapsed().as_millis() as u64 >= FOCUS_MAX_AGE_MS);
+        if stale {
+            return (self.request_focus(), None);
+        }
+        (epoch_now, None)
     }
 
     /// Resolve queued plain key presses whose focus snapshot is in (or whose wait ran
@@ -1170,22 +1225,48 @@ impl InputWorker {
     fn drain_pending_keys(&mut self, force: bool) {
         while let Some(k) = self.pending_keys.front() {
             let waited = k.queued_at.elapsed().as_millis() as u64 >= KEY_FOCUS_WAIT_MS;
+            // Settle: the snapshot requested at the trigger shows the old field. Once
+            // the settle window passes, ask for a new one; the key waits for it.
+            if let Some(until) = k.settle_until {
+                if !force && !waited {
+                    if Instant::now() < until {
+                        break;
+                    }
+                    // One request serves every queued key whose settle window passed.
+                    let epoch = self.request_focus();
+                    let now = Instant::now();
+                    for q in self.pending_keys.iter_mut() {
+                        if q.settle_until.is_some_and(|u| now >= u) {
+                            q.epoch = epoch;
+                            q.settle_until = None;
+                        }
+                    }
+                }
+            }
+            let k = self.pending_keys.front().expect("front checked");
             let browser = k.app_name.as_deref().is_some_and(is_chromium_browser);
             let known = !browser || self.focus_sync.private_state(k.hwnd).is_some();
-            let ready = force || waited || (self.focus_sync.is_served(k.epoch) && known);
-            if !ready {
+            let verified = k.settle_until.is_none()
+                && self.focus_sync.is_served(k.epoch)
+                && !self.focus_sync.snapshot_failed.load(Ordering::Acquire)
+                && known;
+            if !(force || waited || verified) {
                 break;
             }
             let k = self.pending_keys.pop_front().expect("front checked");
-            self.resolve_key(k);
+            // Not verified (wait ran out / shutdown / snapshot failed): fail closed.
+            self.resolve_key(k, !verified);
         }
     }
 
     /// Write one plain key press: its row (class only in a password field) and, outside
     /// password fields, its character into the aggregated text.
-    fn resolve_key(&mut self, k: PendingKey) {
+    ///
+    /// `unverified`: no current focus snapshot arrived in time. The field may be a
+    /// password field, so the key is written as a password key (class only).
+    fn resolve_key(&mut self, k: PendingKey, unverified: bool) {
         let private = self.window_private(k.hwnd, k.app_name.as_deref(), k.window_title.as_deref(), true);
-        let password = self.focused_is_password();
+        let password = unverified || self.focused_is_password();
         let window_title = Self::tagged_title(k.window_title, private);
         // Password field or private window: no character anywhere (key class only).
         if !password && !private {
@@ -1330,7 +1411,7 @@ impl InputWorker {
                     return;
                 }
                 let hwnd = foreground_hwnd();
-                let epoch = self.note_foreground(hwnd);
+                let epoch_now = self.note_foreground(hwnd);
 
                 // Clipboard combos (Ctrl+C/X/V): queue a deferred read. The
                 // content is fetched once the copy lands — see clipboard_read_due.
@@ -1378,6 +1459,7 @@ impl InputWorker {
                         // One key row per press (own timestamp) plus the aggregated
                         // text. Written once the focus snapshot is current (password
                         // field? Incognito window?), see drain_pending_keys.
+                        let (epoch, settle_until) = self.key_focus_requirement(epoch_now);
                         self.pending_keys.push_back(PendingKey {
                             vk_code,
                             mods,
@@ -1388,12 +1470,13 @@ impl InputWorker {
                             window_title,
                             hwnd,
                             epoch,
+                            settle_until,
                             queued_at: Instant::now(),
                         });
                         // Focus moves after Tab / Enter: later keys wait for the new
-                        // focused element.
+                        // focused element (a settled snapshot, see FOCUS_SETTLE_MS).
                         if c == '\t' || c == '\n' {
-                            self.focus_sync.request();
+                            self.trigger_focus();
                         }
                         self.drain_pending_keys(false);
                     } else if self.config.capture_keystrokes {
@@ -1475,7 +1558,7 @@ impl InputWorker {
                         .lock()
                         .push(ClickElementRequest { x, y, timestamp });
                     // A click can move keyboard focus (into a password field, say).
-                    self.focus_sync.request();
+                    self.trigger_focus();
                 } else {
                     let private = self.window_private(hwnd, event.app_name.as_deref(), event.window_title.as_deref(), false);
                     event.window_title = Self::tagged_title(event.window_title.take(), private);
@@ -1777,6 +1860,8 @@ fn run_input_worker(
         click_queue,
         focused_element,
         focus_sync,
+        last_focus_trigger: None,
+        last_focus_request: None,
         text_buf: String::new(),
         text_app: None,
         text_window: None,
@@ -2711,6 +2796,8 @@ mod tests {
             click_queue: Arc::new(parking_lot::Mutex::new(Vec::new())),
             focused_element: Arc::new(parking_lot::Mutex::new(None)),
             focus_sync: Arc::new(FocusSync::default()),
+            last_focus_trigger: None,
+            last_focus_request: None,
             text_buf: text.to_string(),
             text_app: None,
             text_window: None,
@@ -3051,6 +3138,7 @@ mod tests {
         // A UIA thread is running (id set) — a Tab asks it for the new focus.
         worker.focus_sync.uia_thread_id.store(u32::MAX, Ordering::Release);
         worker.last_fg = foreground_hwnd();
+        worker.last_focus_request = Some(Instant::now()); // snapshot is fresh
 
         worker.process_raw(key_down(0x55, 0)); // u
         worker.process_raw(key_down(0x09, 0)); // Tab -> focus moves
@@ -3068,7 +3156,22 @@ mod tests {
             bounds: None,
             ancestors: None,
         });
-        let want = worker.focus_sync.current();
+        // The snapshot served right after the Tab is NOT trusted (the hook sees Tab
+        // before the app moves focus): keys keep waiting until the settle window passes
+        // and a newer snapshot is served.
+        let early = worker.focus_sync.current();
+        worker.focus_sync.served.store(early, Ordering::Release);
+        worker.flush_due();
+        assert_eq!(worker.pending_keys.len(), 2);
+        worker.last_focus_trigger = Some(Instant::now() - Duration::from_millis(FOCUS_SETTLE_MS + 1));
+        for k in worker.pending_keys.iter_mut() {
+            k.settle_until = Some(Instant::now() - Duration::from_millis(1));
+        }
+        worker.flush_due();
+        // A fresh snapshot was requested for the settled state; still not served.
+        assert_eq!(worker.pending_keys.len(), 2);
+        assert!(worker.focus_sync.current() > early || worker.focus_sync.uia_thread_id.load(Ordering::Acquire) == 0);
+        let want = worker.pending_keys[0].epoch;
         worker.focus_sync.served.store(want, Ordering::Release);
         worker.flush_due();
         assert!(worker.pending_keys.is_empty());
@@ -3084,6 +3187,64 @@ mod tests {
         );
         // Password characters never reach the aggregated text.
         assert_eq!(worker.text_buf, "u\t");
+    }
+
+    #[test]
+    fn test_late_focus_snapshot_fails_closed() {
+        // The snapshot never arrives (or the UIA read failed): after the wait the key is
+        // a class-only password key, and nothing reaches the aggregated text.
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let mut worker = make_test_worker(tx, "");
+        worker.config.capture_keystrokes = true;
+        worker.focus_sync.uia_thread_id.store(u32::MAX, Ordering::Release);
+        worker.last_fg = foreground_hwnd();
+        worker.last_focus_request = Some(Instant::now());
+        worker.process_raw(key_down(0x09, 0)); // Tab
+        worker.process_raw(key_down(0x53, 0)); // s
+        worker.flush_due();
+        assert_eq!(worker.pending_keys.len(), 1);
+        worker.pending_keys[0].queued_at = Instant::now() - Duration::from_millis(KEY_FOCUS_WAIT_MS + 1);
+        worker.flush_due();
+        assert!(worker.pending_keys.is_empty());
+        let keys = plain_keys(&rx);
+        assert_eq!(keys.last().unwrap(), &(0, 0, Some("[char]".to_string()), true));
+        assert!(!worker.text_buf.contains('s'));
+    }
+
+    #[test]
+    fn test_failed_snapshot_is_not_trusted() {
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let mut worker = make_test_worker(tx, "");
+        worker.config.capture_keystrokes = true;
+        worker.focus_sync.snapshot_failed.store(true, Ordering::Release);
+        worker.last_fg = foreground_hwnd();
+        worker.process_raw(key_down(0x53, 0)); // s
+        // Served, but the focused element could not be read: wait, then fail closed.
+        assert_eq!(worker.pending_keys.len(), 1);
+        worker.pending_keys[0].queued_at = Instant::now() - Duration::from_millis(KEY_FOCUS_WAIT_MS + 1);
+        worker.flush_due();
+        let keys = plain_keys(&rx);
+        assert_eq!(keys, vec![(0, 0, Some("[char]".to_string()), true)]);
+        assert!(worker.text_buf.is_empty());
+    }
+
+    #[test]
+    fn test_stale_snapshot_is_refreshed_before_a_key_is_trusted() {
+        // Focus moved with no Tab / click we saw (autofocus): a snapshot older than
+        // FOCUS_MAX_AGE_MS is refreshed and the key waits for the new one.
+        let (tx, _rx) = crossbeam_channel::bounded(64);
+        let mut worker = make_test_worker(tx, "");
+        worker.config.capture_keystrokes = true;
+        worker.focus_sync.uia_thread_id.store(u32::MAX, Ordering::Release);
+        worker.last_fg = foreground_hwnd();
+        worker.last_focus_request = Some(Instant::now() - Duration::from_millis(FOCUS_MAX_AGE_MS + 1));
+        let before = worker.focus_sync.current();
+        worker.process_raw(key_down(0x53, 0));
+        assert_eq!(worker.focus_sync.current(), before + 1);
+        assert_eq!(worker.pending_keys[0].epoch, before + 1);
+        // A fresh snapshot is reused for the next keys (no request per keystroke).
+        worker.process_raw(key_down(0x54, 0));
+        assert_eq!(worker.focus_sync.current(), before + 1);
     }
 
     #[test]
