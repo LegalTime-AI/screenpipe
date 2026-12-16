@@ -446,13 +446,17 @@ fn spawn_clipboard_worker_thread(
                 } else {
                     None
                 };
-                let event = clipboard_event(
+                let mut event = clipboard_event(
                     req.operation,
                     content,
                     req.start,
                     &current_app,
                     &current_window,
                 );
+                // The row is stamped with the key press, not with the moment
+                // the (bounded) pasteboard wait + read finished.
+                event.timestamp = req.timestamp;
+                event.relative_ms = req.relative_ms;
                 if let Err(err) = req.tx.try_send(event) {
                     debug!(?err, "clipboard worker dropped event");
                 }
@@ -799,6 +803,9 @@ fn dispatch_click(
 /// Clipboard capture request — processed by a dedicated worker thread.
 struct ClipboardRequest {
     operation: char,
+    /// When the Cmd+C/X/V key went down (the row's timestamp).
+    timestamp: chrono::DateTime<Utc>,
+    relative_ms: u64,
     capture_content: bool,
     apply_pii: bool,
     start: Instant,
@@ -1486,6 +1493,8 @@ extern "C" fn tap_callback(
                     }
                     let sent = state.clipboard_tx.try_send(ClipboardRequest {
                         operation,
+                        timestamp,
+                        relative_ms: t,
                         capture_content: state.config.capture_clipboard_content,
                         apply_pii: state.config.apply_pii_removal,
                         start: state.start,
