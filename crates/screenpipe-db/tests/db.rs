@@ -242,6 +242,68 @@ mod tests {
         assert_eq!(count, rows.len());
     }
 
+    /// Plain key-press rows (key row with its name in text_content) stay out
+    /// of /search input results and counts; shortcut / special-key rows and
+    /// text rows are returned as before.
+    #[tokio::test]
+    async fn test_plain_key_rows_excluded_from_input_search() {
+        let db = setup_test_db().await;
+        for (ts, kind, text) in [
+            ("2026-07-09T04:00:00.000Z", "key", Some("a")),
+            ("2026-07-09T04:00:01.000Z", "key", Some("Enter")),
+            ("2026-07-09T04:00:02.000Z", "key", None),
+            ("2026-07-09T04:00:03.000Z", "text", Some("a\n")),
+        ] {
+            sqlx::query(
+                "INSERT INTO ui_events (timestamp, event_type, text_content) VALUES (?1, ?2, ?3)",
+            )
+            .bind(ts)
+            .bind(kind)
+            .bind(text)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        }
+        let rows = db
+            .search_ui_events_ordered(
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                100,
+                0,
+                Order::Ascending,
+                false,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        let count = db
+            .count_search_results_with_tags_filtered(
+                "",
+                ContentType::Input,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
     /// `search_with_tags` restricts OCR/audio results to captures carrying ALL
     /// of the given tags (intersection), an empty slice disables the filter,
     /// and `count_search_results_with_tags` agrees so pagination stays correct.

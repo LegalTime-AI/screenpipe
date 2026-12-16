@@ -335,7 +335,9 @@ impl DatabaseManager {
         order: Order,
         context_only: bool,
     ) -> Result<Vec<UiEventRecord>, sqlx::Error> {
-        let mut conditions = vec!["1=1".to_string()];
+        // Plain key-press rows (key name in text_content) are for direct
+        // database readers; /search keeps returning what it did before them.
+        let mut conditions = vec![crate::types::NOT_PLAIN_KEY_ROW.to_string()];
         let mut bind_values: Vec<String> = Vec::new();
 
         if context_only {
