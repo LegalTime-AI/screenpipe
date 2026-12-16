@@ -16,7 +16,7 @@
 //! For non-Chromium browsers (Firefox, Safari) we fall back to title-based
 //! detection via [`super::titles::is_title_private`].
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -27,9 +27,11 @@ use super::IncognitoDetector;
 
 /// How long a cached AppleScript result is considered valid.
 ///
-/// AppleScript calls take ~150-200 ms.  Caching avoids repeated round-trips
-/// within a single capture cycle (typically 1-3 s).
-const CACHE_TTL: Duration = Duration::from_secs(2);
+/// AppleScript calls take ~150-200 ms (seconds when the browser is busy).
+/// The detector is process-wide, so this cache spans captures. A window
+/// title not seen in the current entry always re-queries, so a newly opened
+/// private window is never served from a stale entry.
+const CACHE_TTL: Duration = Duration::from_secs(15);
 
 /// Chromium-based browser names (lowercased) for which the AppleScript
 /// window properties API is available.  Arc is excluded — its AppleScript
@@ -60,19 +62,38 @@ fn applescript_app_name(app_name: &str) -> &str {
 
 /// Batch cache: stores incognito window titles from a single AppleScript call.
 struct BatchCache {
-    app_name: String,
     incognito_window_titles: HashSet<String>,
+    /// Titles that were checked against this query and found not private.
+    normal_window_titles: HashSet<String>,
     timestamp: Instant,
 }
 
+impl BatchCache {
+    /// Cached verdict for `window_title`, or `None` when the entry is stale
+    /// or the title was not part of the query that built it.
+    fn verdict(&self, window_title: &str, ttl: Duration) -> Option<bool> {
+        if self.timestamp.elapsed() >= ttl {
+            return None;
+        }
+        if self.incognito_window_titles.contains(window_title) {
+            Some(true)
+        } else if self.normal_window_titles.contains(window_title) {
+            Some(false)
+        } else {
+            None
+        }
+    }
+}
+
 pub struct MacOSIncognitoDetector {
-    cache: Mutex<Option<BatchCache>>,
+    /// Keyed by lowercased app name, so two browsers don't evict each other.
+    cache: Mutex<HashMap<String, BatchCache>>,
 }
 
 impl MacOSIncognitoDetector {
     pub fn new() -> Self {
         Self {
-            cache: Mutex::new(None),
+            cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -164,27 +185,34 @@ end if"#,
     /// Check if a window title belongs to an incognito window, using the
     /// batch cache.  One AppleScript call per browser per TTL interval.
     fn check_with_cache(&self, app_name: &str, window_title: &str) -> Option<bool> {
+        let key = app_name.to_lowercase();
         {
             let cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(entry) = cache.as_ref() {
-                if entry.app_name.eq_ignore_ascii_case(app_name)
-                    && entry.timestamp.elapsed() < CACHE_TTL
-                {
-                    return Some(entry.incognito_window_titles.contains(window_title));
-                }
+            if let Some(v) = cache
+                .get(&key)
+                .and_then(|e| e.verdict(window_title, CACHE_TTL))
+            {
+                return Some(v);
             }
         }
 
         let titles = Self::query_incognito_titles(app_name)?;
         let is_incognito = titles.contains(window_title);
+        let mut normal_window_titles = HashSet::new();
+        if !is_incognito {
+            normal_window_titles.insert(window_title.to_string());
+        }
 
         {
             let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
-            *cache = Some(BatchCache {
-                app_name: app_name.to_string(),
-                incognito_window_titles: titles,
-                timestamp: Instant::now(),
-            });
+            cache.insert(
+                key,
+                BatchCache {
+                    incognito_window_titles: titles,
+                    normal_window_titles,
+                    timestamp: Instant::now(),
+                },
+            );
         }
         Some(is_incognito)
     }
@@ -248,70 +276,63 @@ mod tests {
         assert!(!detector.is_incognito("Safari", 0, "Apple"));
     }
 
+    fn entry(incognito: &[&str], normal: &[&str], age: Duration) -> BatchCache {
+        BatchCache {
+            incognito_window_titles: incognito.iter().map(|s| s.to_string()).collect(),
+            normal_window_titles: normal.iter().map(|s| s.to_string()).collect(),
+            timestamp: Instant::now() - age,
+        }
+    }
+
     #[test]
     fn test_batch_cache_with_window_titles() {
         let detector = MacOSIncognitoDetector::new();
+        detector.cache.lock().unwrap().insert(
+            "google chrome".to_string(),
+            entry(&["Secret Page", "Dog"], &["GitHub"], Duration::ZERO),
+        );
 
-        {
-            let mut cache = detector.cache.lock().unwrap();
-            *cache = Some(BatchCache {
-                app_name: "Google Chrome".to_string(),
-                incognito_window_titles: {
-                    let mut s = HashSet::new();
-                    s.insert("Secret Page".to_string());
-                    s.insert("Dog".to_string());
-                    s
-                },
-                timestamp: Instant::now(),
-            });
-        }
-
+        // All three are cache hits (no osascript): mixed-case app name too.
         assert!(detector.is_incognito("Google Chrome", 0, "Dog"));
-        assert!(detector.is_incognito("Google Chrome", 0, "Secret Page"));
+        assert!(detector.is_incognito("google chrome", 0, "Secret Page"));
         assert!(!detector.is_incognito("Google Chrome", 0, "GitHub"));
     }
 
     #[test]
-    fn test_cache_different_app_misses() {
-        let detector = MacOSIncognitoDetector::new();
-
-        {
-            let mut cache = detector.cache.lock().unwrap();
-            *cache = Some(BatchCache {
-                app_name: "Google Chrome".to_string(),
-                incognito_window_titles: {
-                    let mut s = HashSet::new();
-                    s.insert("Dog".to_string());
-                    s
-                },
-                timestamp: Instant::now(),
-            });
-        }
-
-        // Different app should miss cache
-        let result = detector.check_with_cache("Brave Browser", "Dog");
-        if let Some(val) = result {
-            let _ = val;
-        }
+    fn test_cache_verdict_within_ttl() {
+        let e = entry(&["Dog"], &["GitHub"], Duration::from_secs(10));
+        assert_eq!(e.verdict("Dog", CACHE_TTL), Some(true));
+        assert_eq!(e.verdict("GitHub", CACHE_TTL), Some(false));
+        // A title the query never saw (e.g. a newly opened window) must
+        // re-query instead of being assumed normal.
+        assert_eq!(e.verdict("New Tab", CACHE_TTL), None);
     }
 
     #[test]
     fn test_cache_expiry() {
-        let detector = MacOSIncognitoDetector::new();
+        let e = entry(&["Dog"], &["GitHub"], CACHE_TTL + Duration::from_secs(1));
+        assert_eq!(e.verdict("Dog", CACHE_TTL), None);
+        assert_eq!(e.verdict("GitHub", CACHE_TTL), None);
+    }
 
+    #[test]
+    fn test_cache_ttl_in_range() {
+        // Long enough to span many captures, short enough to notice changes.
+        assert!(CACHE_TTL >= Duration::from_secs(10) && CACHE_TTL <= Duration::from_secs(30));
+    }
+
+    #[test]
+    fn test_cache_per_app() {
+        let detector = MacOSIncognitoDetector::new();
         {
             let mut cache = detector.cache.lock().unwrap();
-            *cache = Some(BatchCache {
-                app_name: "Google Chrome".to_string(),
-                incognito_window_titles: HashSet::new(),
-                timestamp: Instant::now() - Duration::from_secs(10),
-            });
+            cache.insert("google chrome".into(), entry(&["Dog"], &[], Duration::ZERO));
+            cache.insert(
+                "microsoft edge".into(),
+                entry(&[], &["Dog"], Duration::ZERO),
+            );
         }
-
-        // Cache is expired — will re-query or fall back
-        let result = detector.check_with_cache("Google Chrome", "Dog");
-        if let Some(val) = result {
-            let _ = val;
-        }
+        assert!(detector.is_incognito("Google Chrome", 0, "Dog"));
+        assert!(!detector.is_incognito("Microsoft Edge", 0, "Dog"));
     }
 }

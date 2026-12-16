@@ -67,9 +67,32 @@ pub fn create_detector() -> Box<dyn IncognitoDetector> {
     return Box::new(linux::LinuxIncognitoDetector);
 }
 
+/// Process-wide incognito detector, shared by every tree walker.
+///
+/// Tree walkers are rebuilt for every capture; a detector per walker would
+/// throw its AppleScript result cache away each time and re-run `osascript`
+/// against the browser on every walk.
+pub fn shared_detector() -> &'static dyn IncognitoDetector {
+    static DETECTOR: std::sync::OnceLock<Box<dyn IncognitoDetector>> = std::sync::OnceLock::new();
+    DETECTOR.get_or_init(create_detector).as_ref()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_shared_detector_is_one_instance() {
+        let a = shared_detector() as *const dyn IncognitoDetector as *const ();
+        let b = shared_detector() as *const dyn IncognitoDetector as *const ();
+        assert_eq!(a, b);
+        let from_thread = std::thread::spawn(|| {
+            shared_detector() as *const dyn IncognitoDetector as *const () as usize
+        })
+        .join()
+        .unwrap();
+        assert_eq!(a as usize, from_thread);
+    }
 
     #[test]
     fn test_create_detector_returns_something() {

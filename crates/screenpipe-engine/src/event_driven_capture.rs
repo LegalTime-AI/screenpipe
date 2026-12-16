@@ -2493,7 +2493,12 @@ async fn do_capture(
     // attempts — they're user/incognito filters, not real walks.
     match tree_walk_result {
         TreeWalkResult::Found(ref snap) => {
-            walk_budget.record_walk(&snap.app_name, snap.walk_duration, snap.truncated);
+            walk_budget.record_walk(
+                &snap.app_name,
+                snap.walk_duration,
+                snap.truncation_reason,
+                snap.node_count,
+            );
             if snap.walk_duration > std::time::Duration::from_millis(100) {
                 let next = walk_budget.should_walk(&snap.app_name);
                 debug!(

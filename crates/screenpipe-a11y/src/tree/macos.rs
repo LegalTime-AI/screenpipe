@@ -469,7 +469,7 @@ fn should_poke_enhanced_mode(pid: i32, app_lower: &str) -> bool {
 /// macOS tree walker using cidre's AX bindings.
 pub struct MacosTreeWalker {
     config: TreeWalkerConfig,
-    incognito_detector: Box<dyn crate::incognito::IncognitoDetector>,
+    incognito_detector: &'static dyn crate::incognito::IncognitoDetector,
 }
 
 impl MacosTreeWalker {
@@ -477,7 +477,9 @@ impl MacosTreeWalker {
         config.compile_patterns();
         Self {
             config,
-            incognito_detector: crate::incognito::create_detector(),
+            // Process-wide: walkers are rebuilt per capture, so a per-walker
+            // detector never hit its AppleScript cache.
+            incognito_detector: crate::incognito::shared_detector(),
         }
     }
 }
@@ -503,8 +505,6 @@ impl TreeWalkerPlatform for MacosTreeWalker {
 
 impl MacosTreeWalker {
     fn walk_focused_window_inner(&self) -> Result<TreeWalkResult> {
-        let start = Instant::now();
-
         // 1. Get the focused application via the AX system-wide element.
         // This stays within the accessibility stack instead of relying on
         // NSWorkspace's foreground-app state from a background thread.
@@ -653,6 +653,12 @@ impl MacosTreeWalker {
         if !window_pattern::passes_includes(included_patterns.as_ref(), &app_lower, &window_lower) {
             return Ok(TreeWalkResult::Skipped(SkipReason::NotInIncludeList));
         }
+
+        // The walk deadline starts here, after the app lookup, enhanced-mode
+        // poke and incognito/ignore checks. Those pre-checks (an AppleScript
+        // round-trip for Chromium) used to eat the whole walk_timeout, ending
+        // the walk at node 0 and feeding the budget a bogus truncation.
+        let start = Instant::now();
 
         // 3. Read window frame for normalizing element bounds to 0-1 coords
         let mut state = WalkState::new(
