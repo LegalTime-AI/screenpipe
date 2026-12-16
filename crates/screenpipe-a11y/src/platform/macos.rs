@@ -3045,8 +3045,10 @@ mod tests {
     fn excluded_and_private_windows_get_no_ax_lookup_but_keep_their_row() {
         let (tx, rx) = bounded(8);
         // default() (patterns not compiled yet) so excluded_apps is resolved lazily
-        let mut config = UiCaptureConfig::default();
-        config.excluded_apps = vec!["secretapp".to_string()];
+        let config = UiCaptureConfig {
+            excluded_apps: vec!["secretapp".to_string()],
+            ..Default::default()
+        };
         assert!(!config.should_capture_app("SecretApp"));
         let lookup_never = |_: f64, _: f64, _: &UiCaptureConfig, _: i32| -> Option<ElementContext> {
             panic!("AX lookup must not run for excluded/private windows")
