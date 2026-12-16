@@ -20,7 +20,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 use tracing::{debug, error, warn};
 
-use super::windows_uia::{self, ClickElementRequest};
+use super::windows_uia::{self, is_chromium_browser, ClickElementRequest, FocusSync};
+use std::collections::VecDeque;
 
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
@@ -229,6 +230,8 @@ impl UiRecorder {
         // Shared state for UIA thread
         let click_queue = Arc::new(Mutex::new(Vec::<ClickElementRequest>::new()));
         let focused_element = Arc::new(Mutex::new(None::<ElementContext>));
+        // Focus refresh hand-off worker <-> UIA thread (password fields, Incognito windows).
+        let focus_sync = Arc::new(FocusSync::default());
 
         // Most recent input timestamp (ms since start), used by the UIA worker to skip
         // tree captures during/just after user input when prioritize_input_latency is on.
@@ -241,6 +244,9 @@ impl UiRecorder {
         // inversion one step downstream. A soft cap in `enqueue_raw` bounds
         // memory if the worker wedges.
         let (raw_tx, raw_rx) = unbounded::<RawInput>();
+        // Click element contexts (thread 4) go back through the worker so each click is
+        // ONE row carrying its element.
+        let raw_tx_ctx = raw_tx.clone();
 
         // Thread 1: Native Windows hooks — minimal callbacks that snapshot and
         // enqueue. These callbacks are the system-wide synchronous input path;
@@ -269,6 +275,7 @@ impl UiRecorder {
         let window_w = current_window.clone();
         let click_queue_w = click_queue.clone();
         let focused_element_w = focused_element.clone();
+        let focus_sync_w = focus_sync.clone();
         threads.push(
             thread::Builder::new()
                 .name("a11y-input-worker".into())
@@ -283,6 +290,7 @@ impl UiRecorder {
                         window_w,
                         click_queue_w,
                         focused_element_w,
+                        focus_sync_w,
                     );
                 })
                 .expect("failed to spawn a11y-input-worker thread"),
@@ -314,6 +322,7 @@ impl UiRecorder {
         let click_queue3 = click_queue.clone();
         let focused_element3 = focused_element.clone();
         let last_input_at_ms3 = last_input_at_ms.clone();
+        let focus_sync3 = focus_sync.clone();
         threads.push(thread::spawn(move || {
             windows_uia::run_uia_thread(
                 tree_tx,
@@ -324,37 +333,25 @@ impl UiRecorder {
                 config3,
                 start_time,
                 last_input_at_ms3,
+                focus_sync3,
             );
         }));
 
-        // Thread 4: Element context enrichment (sends enriched click events)
-        let tx4 = tx.clone();
+        // Thread 4: Element context enrichment. The precise element (ElementFromPoint)
+        // goes back to the input worker, which holds the click and writes ONE row with it
+        // (no separate element-context-only row: one click = one row).
         let stop4 = stop.clone();
         threads.push(thread::spawn(move || {
             while let Ok((req, ctx)) = element_rx.recv() {
                 if stop4.load(Ordering::Relaxed) {
                     break;
                 }
-
-                // Send a supplementary event with the element context for the click
-                let event = UiEvent {
-                    id: None,
+                let _ = raw_tx_ctx.send(RawInput::ClickElement {
+                    x: req.x,
+                    y: req.y,
                     timestamp: req.timestamp,
-                    relative_ms: 0,
-                    data: EventData::Click {
-                        x: req.x,
-                        y: req.y,
-                        button: 0,
-                        click_count: 0, // Marker: this is an element-context-only event
-                        modifiers: 0,
-                    },
-                    app_name: None,
-                    window_title: None,
-                    browser_url: None,
-                    element: Some(ctx),
-                    frame_id: None,
-                };
-                let _ = tx4.try_send(event);
+                    element: ctx,
+                });
             }
         }));
 
@@ -453,6 +450,58 @@ enum RawInput {
         timestamp: chrono::DateTime<Utc>,
         relative_ms: u64,
     },
+    /// Precise element under a click (UIA ElementFromPoint, thread 4).
+    ClickElement {
+        x: i32,
+        y: i32,
+        timestamp: chrono::DateTime<Utc>,
+        element: ElementContext,
+    },
+}
+
+/// Wheel units per notch (WHEEL_DELTA). Each notch is its own scroll row (1:1 capture);
+/// high-resolution wheels / touchpads that send fractions of a notch get one row per
+/// notch's worth, the remainder when the gesture pauses.
+const WHEEL_DELTA: i32 = 120;
+
+/// How long a plain key press waits for a requested focus refresh (or a browser
+/// window's Incognito check) before it is written anyway. Keys are only held after a
+/// Tab / Enter / click / window change, on the worker thread (never the hook path).
+const KEY_FOCUS_WAIT_MS: u64 = 750;
+
+/// How long a click waits for its precise element (ElementFromPoint) before it is
+/// written with the last focused element instead.
+const CLICK_ELEMENT_WAIT_MS: u64 = 400;
+
+/// Marker appended to the window title of rows from an Incognito / InPrivate browser
+/// window whose own title does not say so, so every reader's private-window rule applies.
+const PRIVATE_TITLE_MARKER: &str = " (Incognito)";
+
+/// A plain key press waiting for its focus snapshot.
+struct PendingKey {
+    vk_code: u16,
+    mods: u8,
+    c: char,
+    timestamp: chrono::DateTime<Utc>,
+    relative_ms: u64,
+    app_name: Option<String>,
+    window_title: Option<String>,
+    hwnd: isize,
+    epoch: u64,
+    queued_at: Instant,
+}
+
+/// A click waiting for its precise element.
+struct PendingClick {
+    event: UiEvent,
+    x: i32,
+    y: i32,
+    hwnd: isize,
+    queued_at: Instant,
+}
+
+fn foreground_hwnd() -> isize {
+    unsafe { GetForegroundWindow().0 as isize }
 }
 
 /// Consecutive `WM_MOUSEWHEEL` ticks within this window are coalesced into a
@@ -506,10 +555,45 @@ fn enqueue_raw(state: &CallbackState, raw: RawInput) {
     let _ = state.raw_tx.send(raw);
 }
 
+/// One scroll row (one wheel notch).
+#[allow(clippy::too_many_arguments)]
+fn emit_scroll_row(
+    tx: &Sender<UiEvent>,
+    x: i32,
+    y: i32,
+    delta: i32,
+    timestamp: chrono::DateTime<Utc>,
+    relative_ms: u64,
+    app_name: Option<String>,
+    window_title: Option<String>,
+) {
+    let event = UiEvent {
+        id: None,
+        timestamp,
+        relative_ms,
+        data: EventData::Scroll {
+            x,
+            y,
+            delta_x: 0,
+            delta_y: delta.clamp(i16::MIN as i32, i16::MAX as i32) as i16,
+        },
+        app_name,
+        window_title,
+        browser_url: None,
+        element: None,
+        frame_id: None,
+    };
+    let _ = tx.try_send(event);
+}
+
 /// Emit the accumulated scroll as a single `Scroll` event. `delta_y` is summed
 /// as i32 while aggregating and clamped to i16 (the wire type) on emit; real
 /// tick sums stay well within range.
 fn emit_aggregated_scroll(tx: &Sender<UiEvent>, agg: ScrollAggregator) {
+    // Whole notches were already written; only a non-zero remainder is a row.
+    if agg.accumulated_delta == 0 {
+        return;
+    }
     let event = UiEvent {
         id: None,
         timestamp: agg.start_timestamp,
@@ -957,6 +1041,8 @@ struct PendingClipboard {
     relative_ms: u64,
     app_name: Option<String>,
     window_title: Option<String>,
+    /// Foreground window at key-down (Incognito check at read time).
+    hwnd: isize,
     /// Clipboard sequence number at key-down; for copy/cut the worker waits
     /// for it to change (the copy landing) before reading content.
     seq_at_keydown: Option<u32>,
@@ -995,10 +1081,17 @@ struct InputWorker {
     current_window: Arc<Mutex<Option<String>>>,
     click_queue: Arc<Mutex<Vec<ClickElementRequest>>>,
     focused_element: Arc<Mutex<Option<ElementContext>>>,
+    focus_sync: Arc<FocusSync>,
     text_buf: String,
+    /// App / window the buffered text was typed in (the text row carries them).
+    text_app: Option<String>,
+    text_window: Option<String>,
     last_text_time: Option<Instant>,
     scroll_aggregator: Option<ScrollAggregator>,
     pending_clipboard: Vec<PendingClipboard>,
+    pending_keys: VecDeque<PendingKey>,
+    pending_clicks: Vec<PendingClick>,
+    last_fg: isize,
     last_drops_seen: u64,
     last_drop_log: Option<Instant>,
 }
@@ -1040,6 +1133,119 @@ impl InputWorker {
         let _ = self.tx.try_send(event);
     }
 
+    /// Whether rows from this window must be treated as private browsing: its title says
+    /// so, or it is a Chromium-family browser window the UIA thread found Incognito /
+    /// InPrivate. Not checked yet: `fail_closed` decides.
+    fn window_private(&self, hwnd: isize, app: Option<&str>, title: Option<&str>, fail_closed: bool) -> bool {
+        if title.is_some_and(crate::incognito::is_title_private) {
+            return true;
+        }
+        if !app.is_some_and(is_chromium_browser) {
+            return false;
+        }
+        self.focus_sync.private_state(hwnd).unwrap_or(fail_closed)
+    }
+
+    /// The window title a row from a private window carries (marker appended when the
+    /// title itself does not say Incognito / InPrivate).
+    fn tagged_title(title: Option<String>, private: bool) -> Option<String> {
+        if !private || title.as_deref().is_some_and(crate::incognito::is_title_private) {
+            return title;
+        }
+        Some(format!("{}{}", title.unwrap_or_default(), PRIVATE_TITLE_MARKER))
+    }
+
+    /// Note the foreground window; a change asks for a fresh focus snapshot. Returns
+    /// the focus epoch a key typed now must wait for.
+    fn note_foreground(&mut self, hwnd: isize) -> u64 {
+        if hwnd != self.last_fg {
+            self.last_fg = hwnd;
+            return self.focus_sync.request();
+        }
+        self.focus_sync.current()
+    }
+
+    /// Resolve queued plain key presses whose focus snapshot is in (or whose wait ran
+    /// out; `force` on shutdown), oldest first so text keeps its order.
+    fn drain_pending_keys(&mut self, force: bool) {
+        while let Some(k) = self.pending_keys.front() {
+            let waited = k.queued_at.elapsed().as_millis() as u64 >= KEY_FOCUS_WAIT_MS;
+            let browser = k.app_name.as_deref().is_some_and(is_chromium_browser);
+            let known = !browser || self.focus_sync.private_state(k.hwnd).is_some();
+            let ready = force || waited || (self.focus_sync.is_served(k.epoch) && known);
+            if !ready {
+                break;
+            }
+            let k = self.pending_keys.pop_front().expect("front checked");
+            self.resolve_key(k);
+        }
+    }
+
+    /// Write one plain key press: its row (class only in a password field) and, outside
+    /// password fields, its character into the aggregated text.
+    fn resolve_key(&mut self, k: PendingKey) {
+        let private = self.window_private(k.hwnd, k.app_name.as_deref(), k.window_title.as_deref(), true);
+        let password = self.focused_is_password();
+        let window_title = Self::tagged_title(k.window_title, private);
+        // Password field or private window: no character anywhere (key class only).
+        if !password && !private {
+            if self.text_app != k.app_name || self.text_window != window_title {
+                flush_text_buffer(self);
+                self.text_app = k.app_name.clone();
+                self.text_window = window_title.clone();
+            }
+            if k.c == '\x08' {
+                self.text_buf.pop();
+            } else {
+                self.text_buf.push(k.c);
+            }
+            self.last_text_time = Some(Instant::now());
+        }
+        if self.config.capture_keystrokes {
+            self.emit_plain_key_event(
+                k.vk_code,
+                k.mods,
+                k.c,
+                password,
+                private,
+                k.timestamp,
+                k.relative_ms,
+                k.app_name,
+                window_title,
+            );
+        }
+    }
+
+    /// Write held clicks whose element arrived (`element`) or whose wait ran out.
+    fn emit_click(&mut self, idx: usize, element: Option<ElementContext>) {
+        let mut c = self.pending_clicks.remove(idx);
+        let app = c.event.app_name.clone();
+        let title = c.event.window_title.clone();
+        // Title marker only when known private; the element's value goes whenever the
+        // window is not known to be normal (fail closed on content).
+        let private = self.window_private(c.hwnd, app.as_deref(), title.as_deref(), false);
+        let maybe_private = self.window_private(c.hwnd, app.as_deref(), title.as_deref(), true);
+        if let Some(mut el) = element.or_else(|| c.event.element.take()) {
+            if maybe_private {
+                el.value = None;
+            }
+            c.event.element = Some(el);
+        }
+        c.event.window_title = Self::tagged_title(c.event.window_title.take(), private);
+        let _ = self.tx.try_send(c.event);
+    }
+
+    fn flush_due_clicks(&mut self, force: bool) {
+        let mut i = 0;
+        while i < self.pending_clicks.len() {
+            if force || self.pending_clicks[i].queued_at.elapsed().as_millis() as u64 >= CLICK_ELEMENT_WAIT_MS {
+                self.emit_click(i, None);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
     /// Whether the focused element (last UIA focus snapshot) is a password
     /// field: UIA IsPassword (surfaced as role "PasswordBox" by
     /// `element_to_context`) or the shared role/name heuristic.
@@ -1067,13 +1273,14 @@ impl InputWorker {
         vk_code: u16,
         mods: u8,
         c: char,
+        password: bool,
+        private: bool,
         timestamp: chrono::DateTime<Utc>,
         relative_ms: u64,
         app_name: Option<String>,
         window_title: Option<String>,
     ) {
-        let password = self.focused_is_password();
-        let (key_code, key) = plain_key_identity(vk_code, c, password);
+        let (key_code, key) = plain_key_identity(vk_code, c, password || private);
         let element = if password {
             Some(ElementContext {
                 role: "PasswordBox".to_string(),
@@ -1122,6 +1329,8 @@ impl InputWorker {
                 ) {
                     return;
                 }
+                let hwnd = foreground_hwnd();
+                let epoch = self.note_foreground(hwnd);
 
                 // Clipboard combos (Ctrl+C/X/V): queue a deferred read. The
                 // content is fetched once the copy lands — see clipboard_read_due.
@@ -1139,12 +1348,17 @@ impl InputWorker {
                             relative_ms,
                             app_name,
                             window_title,
+                            hwnd,
                             seq_at_keydown: clip_seq,
                             queued_at: Instant::now(),
                         });
                         return;
                     }
                 }
+
+                // Rows without typed text carry the window's private marker when known.
+                let private = self.window_private(hwnd, app_name.as_deref(), window_title.as_deref(), false);
+                let shown_title = Self::tagged_title(window_title.clone(), private);
 
                 // Key events for shortcuts (Ctrl or Win held)
                 if mods & 0x0A != 0 {
@@ -1155,32 +1369,33 @@ impl InputWorker {
                             timestamp,
                             relative_ms,
                             app_name,
-                            window_title,
+                            shown_title,
                         );
                     }
                 } else if self.config.capture_text {
                     // Aggregate text input
                     if let Some(c) = vk_to_char(vk_code, mods, caps_on) {
-                        if c == '\x08' {
-                            // Backspace
-                            self.text_buf.pop();
-                        } else {
-                            self.text_buf.push(c);
+                        // One key row per press (own timestamp) plus the aggregated
+                        // text. Written once the focus snapshot is current (password
+                        // field? Incognito window?), see drain_pending_keys.
+                        self.pending_keys.push_back(PendingKey {
+                            vk_code,
+                            mods,
+                            c,
+                            timestamp,
+                            relative_ms,
+                            app_name,
+                            window_title,
+                            hwnd,
+                            epoch,
+                            queued_at: Instant::now(),
+                        });
+                        // Focus moves after Tab / Enter: later keys wait for the new
+                        // focused element.
+                        if c == '\t' || c == '\n' {
+                            self.focus_sync.request();
                         }
-                        self.last_text_time = Some(Instant::now());
-                        // Plus one key row per press (own timestamp); the
-                        // text aggregation above is unchanged.
-                        if self.config.capture_keystrokes {
-                            self.emit_plain_key_event(
-                                vk_code,
-                                mods,
-                                c,
-                                timestamp,
-                                relative_ms,
-                                app_name,
-                                window_title,
-                            );
-                        }
+                        self.drain_pending_keys(false);
                     } else if self.config.capture_keystrokes {
                         // Unknown key, record as key event
                         self.emit_key_event(
@@ -1189,7 +1404,7 @@ impl InputWorker {
                             timestamp,
                             relative_ms,
                             app_name,
-                            window_title,
+                            shown_title,
                         );
                     }
                 } else if self.config.capture_keystrokes {
@@ -1199,7 +1414,7 @@ impl InputWorker {
                         timestamp,
                         relative_ms,
                         app_name,
-                        window_title,
+                        shown_title,
                     );
                 }
             }
@@ -1230,7 +1445,11 @@ impl InputWorker {
                     return;
                 }
 
-                // Attach focused element context (approximate, fast).
+                let hwnd = foreground_hwnd();
+                self.note_foreground(hwnd);
+
+                // Focused element context (approximate, fast) is the fallback when the
+                // precise element does not arrive in time.
                 let element = if self.config.capture_context {
                     self.focused_element.lock().clone()
                 } else {
@@ -1241,13 +1460,41 @@ impl InputWorker {
                 event.app_name = app_name;
                 event.window_title = window_title;
                 event.element = element;
-                let _ = self.tx.try_send(event);
 
-                // Queue ElementFromPoint request for precise element context
                 if self.config.capture_context {
+                    // One row per click: hold it for its precise element
+                    // (ElementFromPoint on the UIA thread, RawInput::ClickElement).
+                    self.pending_clicks.push(PendingClick {
+                        event,
+                        x,
+                        y,
+                        hwnd,
+                        queued_at: Instant::now(),
+                    });
                     self.click_queue
                         .lock()
                         .push(ClickElementRequest { x, y, timestamp });
+                    // A click can move keyboard focus (into a password field, say).
+                    self.focus_sync.request();
+                } else {
+                    let private = self.window_private(hwnd, event.app_name.as_deref(), event.window_title.as_deref(), false);
+                    event.window_title = Self::tagged_title(event.window_title.take(), private);
+                    let _ = self.tx.try_send(event);
+                }
+            }
+
+            RawInput::ClickElement {
+                x,
+                y,
+                timestamp,
+                element,
+            } => {
+                if let Some(i) = self
+                    .pending_clicks
+                    .iter()
+                    .position(|c| c.x == x && c.y == y && c.event.timestamp == timestamp)
+                {
+                    self.emit_click(i, Some(element));
                 }
             }
 
@@ -1269,35 +1516,45 @@ impl InputWorker {
                     return;
                 }
 
+                let private = self.window_private(foreground_hwnd(), app_name.as_deref(), window_title.as_deref(), false);
+                let window_title = Self::tagged_title(window_title, private);
                 let now = Instant::now();
-                // Coalesce consecutive ticks within the aggregation window
-                // into one event; otherwise flush the previous run and start
-                // a fresh one seeded with this tick.
-                let within_window = matches!(
+                // One row per wheel notch (WHEEL_DELTA units), each with its own time.
+                // Fractional deltas (high-resolution wheels, touchpads) accumulate until a
+                // notch's worth; a direction change, another app / window or a pause
+                // writes the remainder first.
+                let continues = matches!(
                     &self.scroll_aggregator,
                     Some(agg) if now.duration_since(agg.last_scroll).as_millis() < SCROLL_AGGREGATION_WINDOW_MS
+                        && agg.app_name == app_name
+                        && agg.window_title == window_title
+                        && (agg.accumulated_delta == 0 || (agg.accumulated_delta > 0) == (delta > 0))
                 );
-
-                if within_window {
-                    if let Some(agg) = self.scroll_aggregator.as_mut() {
-                        agg.accumulated_delta = agg.accumulated_delta.saturating_add(delta);
-                        agg.last_scroll = now;
-                        agg.coords = (x, y);
-                    }
-                } else {
+                if !continues {
                     if let Some(agg) = self.scroll_aggregator.take() {
                         emit_aggregated_scroll(&self.tx, agg);
                     }
-                    self.scroll_aggregator = Some(ScrollAggregator {
-                        last_scroll: now,
-                        accumulated_delta: delta,
-                        coords: (x, y),
-                        app_name,
-                        window_title,
-                        start_timestamp: timestamp,
-                        start_relative_ms: relative_ms,
-                    });
                 }
+                let agg = self.scroll_aggregator.get_or_insert_with(|| ScrollAggregator {
+                    last_scroll: now,
+                    accumulated_delta: 0,
+                    coords: (x, y),
+                    app_name: app_name.clone(),
+                    window_title: window_title.clone(),
+                    start_timestamp: timestamp,
+                    start_relative_ms: relative_ms,
+                });
+                agg.accumulated_delta = agg.accumulated_delta.saturating_add(delta);
+                agg.last_scroll = now;
+                agg.coords = (x, y);
+                while agg.accumulated_delta.abs() >= WHEEL_DELTA {
+                    let step = WHEEL_DELTA * agg.accumulated_delta.signum();
+                    agg.accumulated_delta -= step;
+                    emit_scroll_row(&self.tx, x, y, step, timestamp, relative_ms, app_name.clone(), window_title.clone());
+                }
+                // Remainder (if any) belongs to the next notch / the pause flush.
+                agg.start_timestamp = timestamp;
+                agg.start_relative_ms = relative_ms;
             }
 
             RawInput::Move {
@@ -1348,11 +1605,22 @@ impl InputWorker {
         if !self.pending_clipboard.is_empty() {
             timeout = timeout.min(Duration::from_millis(CLIPBOARD_POLL_INTERVAL_MS));
         }
+        if !self.pending_keys.is_empty() {
+            // The UIA thread serves focus requests asynchronously: re-check soon.
+            timeout = timeout.min(Duration::from_millis(10));
+        }
+        if let Some(c) = self.pending_clicks.first() {
+            timeout = timeout.min(
+                Duration::from_millis(CLICK_ELEMENT_WAIT_MS).saturating_sub(c.queued_at.elapsed()),
+            );
+        }
         timeout
     }
 
     /// Emit any buffered work whose deadline has passed.
     fn flush_due(&mut self) {
+        self.drain_pending_keys(false);
+        self.flush_due_clicks(false);
         if let Some(last) = self.last_text_time {
             if last.elapsed().as_millis() as u64 >= self.config.text_timeout_ms {
                 flush_text_buffer(self);
@@ -1400,7 +1668,11 @@ impl InputWorker {
     }
 
     fn emit_clipboard_event(&self, p: PendingClipboard) {
-        let content = if self.config.capture_clipboard_content {
+        // Private window (or not known yet for a browser): no clipboard content.
+        let private = self.window_private(p.hwnd, p.app_name.as_deref(), p.window_title.as_deref(), false);
+        let maybe_private = self.window_private(p.hwnd, p.app_name.as_deref(), p.window_title.as_deref(), true);
+        let window_title = Self::tagged_title(p.window_title, private);
+        let content = if self.config.capture_clipboard_content && !maybe_private {
             get_clipboard_text().map(|c| {
                 if self.config.apply_pii_removal {
                     remove_pii(&c)
@@ -1420,7 +1692,7 @@ impl InputWorker {
                 content,
             },
             app_name: p.app_name,
-            window_title: p.window_title,
+            window_title,
             browser_url: None,
             element: None,
             frame_id: None,
@@ -1454,6 +1726,8 @@ impl InputWorker {
     /// Shutdown: emit everything still buffered so input typed/scrolled right
     /// before stop isn't lost.
     fn final_flush(&mut self) {
+        self.drain_pending_keys(true);
+        self.flush_due_clicks(true);
         flush_text_buffer(self);
         if let Some(agg) = self.scroll_aggregator.take() {
             emit_aggregated_scroll(&self.tx, agg);
@@ -1470,7 +1744,10 @@ fn flush_text_buffer(state: &mut InputWorker) {
         } else {
             content
         };
-        let event = UiEvent::text(Utc::now(), state.start.elapsed().as_millis() as u64, text);
+        let mut event = UiEvent::text(Utc::now(), state.start.elapsed().as_millis() as u64, text);
+        // The text row says where it was typed (privacy rules downstream need it).
+        event.app_name = state.text_app.take();
+        event.window_title = state.text_window.take();
         let _ = state.tx.try_send(event);
         state.last_text_time = None;
     }
@@ -1487,6 +1764,7 @@ fn run_input_worker(
     current_window: Arc<Mutex<Option<String>>>,
     click_queue: Arc<Mutex<Vec<ClickElementRequest>>>,
     focused_element: Arc<Mutex<Option<ElementContext>>>,
+    focus_sync: Arc<FocusSync>,
 ) {
     debug!("a11y input worker started");
 
@@ -1498,10 +1776,16 @@ fn run_input_worker(
         current_window,
         click_queue,
         focused_element,
+        focus_sync,
         text_buf: String::new(),
+        text_app: None,
+        text_window: None,
         last_text_time: None,
         scroll_aggregator: None,
         pending_clipboard: Vec::new(),
+        pending_keys: VecDeque::new(),
+        pending_clicks: Vec::new(),
+        last_fg: 0,
         last_drops_seen: 0,
         last_drop_log: None,
     };
@@ -2426,7 +2710,10 @@ mod tests {
             current_window: Arc::new(parking_lot::Mutex::new(Some("test window".into()))),
             click_queue: Arc::new(parking_lot::Mutex::new(Vec::new())),
             focused_element: Arc::new(parking_lot::Mutex::new(None)),
+            focus_sync: Arc::new(FocusSync::default()),
             text_buf: text.to_string(),
+            text_app: None,
+            text_window: None,
             last_text_time: if text.is_empty() {
                 None
             } else {
@@ -2434,6 +2721,9 @@ mod tests {
             },
             scroll_aggregator: None,
             pending_clipboard: Vec::new(),
+            pending_keys: VecDeque::new(),
+            pending_clicks: Vec::new(),
+            last_fg: 0,
             last_drops_seen: 0,
             last_drop_log: None,
         }
@@ -2689,6 +2979,26 @@ mod tests {
             relative_ms: 7,
         });
 
+        // capture_context is on by default: element request queued for UIA, and the
+        // click is held for its element (one row per click).
+        assert_eq!(worker.click_queue.lock().len(), 1);
+        assert!(rx.try_recv().is_err());
+        let ts = worker.pending_clicks[0].event.timestamp;
+        worker.process_raw(RawInput::ClickElement {
+            x: 100,
+            y: 200,
+            timestamp: ts,
+            element: ElementContext {
+                role: "Button".into(),
+                name: Some("OK".into()),
+                value: None,
+                description: None,
+                automation_id: None,
+                bounds: None,
+                ancestors: None,
+            },
+        });
+
         let event = rx.try_recv().unwrap();
         match event.data {
             EventData::Click {
@@ -2706,14 +3016,175 @@ mod tests {
             _ => panic!("expected Click event, got {:?}", event.data),
         }
         assert_eq!(event.app_name.as_deref(), Some("test"));
-        // capture_context is on by default: element request queued for UIA.
-        assert_eq!(worker.click_queue.lock().len(), 1);
+        assert_eq!(event.element.as_ref().unwrap().name.as_deref(), Some("OK"));
+        // Exactly one row for the click.
+        assert!(rx.try_recv().is_err());
+        assert!(worker.pending_clicks.is_empty());
+    }
+
+    #[test]
+    fn test_click_without_element_is_written_after_wait() {
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let mut worker = make_test_worker(tx, "");
+        worker.process_raw(RawInput::ButtonDown {
+            x: 1,
+            y: 2,
+            button: 0,
+            mods: 0,
+            timestamp: Utc::now(),
+            relative_ms: 0,
+        });
+        assert!(rx.try_recv().is_err());
+        worker.pending_clicks[0].queued_at =
+            Instant::now() - Duration::from_millis(CLICK_ELEMENT_WAIT_MS + 1);
+        worker.flush_due();
+        let event = rx.try_recv().unwrap();
+        assert!(matches!(event.data, EventData::Click { click_count: 1, .. }));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn test_plain_keys_wait_for_requested_focus_then_drop_password_chars() {
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let mut worker = make_test_worker(tx, "");
+        worker.config.capture_keystrokes = true;
+        // A UIA thread is running (id set) — a Tab asks it for the new focus.
+        worker.focus_sync.uia_thread_id.store(u32::MAX, Ordering::Release);
+        worker.last_fg = foreground_hwnd();
+
+        worker.process_raw(key_down(0x55, 0)); // u
+        worker.process_raw(key_down(0x09, 0)); // Tab -> focus moves
+        worker.process_raw(key_down(0x53, 0)); // s (typed into the password field)
+        worker.process_raw(key_down(0x31, 0)); // 1
+        // 'u' and Tab are written; 's' and '1' wait for the focus snapshot.
+        assert_eq!(worker.pending_keys.len(), 2);
+        // UIA thread: the new focus is a password field.
+        *worker.focused_element.lock() = Some(ElementContext {
+            role: "PasswordBox".into(),
+            name: None,
+            value: None,
+            description: None,
+            automation_id: None,
+            bounds: None,
+            ancestors: None,
+        });
+        let want = worker.focus_sync.current();
+        worker.focus_sync.served.store(want, Ordering::Release);
+        worker.flush_due();
+        assert!(worker.pending_keys.is_empty());
+        let keys = plain_keys(&rx);
+        assert_eq!(
+            keys,
+            vec![
+                (0x55, 0, Some("u".to_string()), false),
+                (0x09, 0, Some("Tab".to_string()), false),
+                (0, 0, Some("[char]".to_string()), true),
+                (0, 0, Some("[char]".to_string()), true),
+            ]
+        );
+        // Password characters never reach the aggregated text.
+        assert_eq!(worker.text_buf, "u\t");
+    }
+
+    #[test]
+    fn test_incognito_browser_window_keys_have_no_characters() {
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let mut worker = make_test_worker(tx, "");
+        worker.config.capture_keystrokes = true;
+        *worker.current_app.lock() = Some("chrome.exe".into());
+        *worker.current_window.lock() = Some("Research notes - Google Chrome".into());
+        let hwnd = foreground_hwnd();
+        worker.last_fg = hwnd;
+
+        // Not classified yet: the key waits.
+        worker.process_raw(key_down(0x51, 0)); // q
+        assert_eq!(worker.pending_keys.len(), 1);
+        worker.focus_sync.private_windows.lock().insert(hwnd, true);
+        worker.flush_due();
+        let event = rx.try_recv().unwrap();
+        assert_eq!(
+            event.window_title.as_deref(),
+            Some("Research notes - Google Chrome (Incognito)")
+        );
+        match event.data {
+            EventData::Key { key, key_code, .. } => {
+                assert_eq!(key.as_deref(), Some("[char]"));
+                assert_eq!(key_code, 0);
+            }
+            other => panic!("expected Key, got {other:?}"),
+        }
+        assert!(worker.text_buf.is_empty());
+    }
+
+    #[test]
+    fn test_unclassified_browser_window_fails_closed_after_wait() {
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let mut worker = make_test_worker(tx, "");
+        worker.config.capture_keystrokes = true;
+        *worker.current_app.lock() = Some("msedge.exe".into());
+        *worker.current_window.lock() = Some("Notes - Work - Microsoft Edge".into());
+        worker.last_fg = foreground_hwnd();
+        worker.process_raw(key_down(0x51, 0));
+        worker.pending_keys[0].queued_at = Instant::now() - Duration::from_millis(KEY_FOCUS_WAIT_MS + 1);
+        worker.flush_due();
+        let event = rx.try_recv().unwrap();
+        assert!(event.window_title.unwrap().ends_with("(Incognito)"));
+        assert!(worker.text_buf.is_empty());
+    }
+
+    #[test]
+    fn test_text_row_carries_app_and_window() {
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let mut worker = make_test_worker(tx, "");
+        worker.process_raw(key_down(0x48, 0));
+        flush_text_buffer(&mut worker);
+        let event = rx.try_recv().unwrap();
+        assert_eq!(event.app_name.as_deref(), Some("test"));
+        assert_eq!(event.window_title.as_deref(), Some("test window"));
+    }
+
+    #[test]
+    fn test_wheel_one_row_per_notch() {
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let mut worker = make_test_worker(tx, "");
+        for d in [-120, -120, -120, 120, 120, 120] {
+            worker.process_raw(RawInput::Wheel {
+                x: 1,
+                y: 2,
+                delta: d,
+                timestamp: Utc::now(),
+                relative_ms: 0,
+            });
+        }
+        let mut rows = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            if let EventData::Scroll { delta_y, .. } = e.data {
+                rows.push(delta_y);
+            }
+        }
+        assert_eq!(rows, vec![-120, -120, -120, 120, 120, 120]);
+        // Fractions accumulate to a notch; the remainder is written on the pause.
+        for _ in 0..3 {
+            worker.process_raw(RawInput::Wheel {
+                x: 1,
+                y: 2,
+                delta: 50,
+                timestamp: Utc::now(),
+                relative_ms: 0,
+            });
+        }
+        let first = rx.try_recv().unwrap();
+        assert!(matches!(first.data, EventData::Scroll { delta_y: 120, .. }));
+        worker.final_flush();
+        let rest = rx.try_recv().unwrap();
+        assert!(matches!(rest.data, EventData::Scroll { delta_y: 30, .. }));
     }
 
     #[test]
     fn test_wheel_aggregates_and_click_flushes() {
         let (tx, rx) = crossbeam_channel::bounded(64);
         let mut worker = make_test_worker(tx, "");
+        worker.config.capture_context = false;
 
         worker.process_raw(RawInput::Wheel {
             x: 1,
@@ -2729,11 +3200,11 @@ mod tests {
             timestamp: Utc::now(),
             relative_ms: 1,
         });
-        assert!(rx.try_recv().is_err()); // still aggregating
-        assert_eq!(
-            worker.scroll_aggregator.as_ref().unwrap().accumulated_delta,
-            240
-        );
+        // One row per notch, written right away.
+        for _ in 0..2 {
+            let e = rx.try_recv().unwrap();
+            assert!(matches!(e.data, EventData::Scroll { delta_y: 120, .. }));
+        }
 
         // A click flushes the in-flight scroll run before the click event.
         worker.process_raw(RawInput::ButtonDown {
@@ -2744,11 +3215,6 @@ mod tests {
             timestamp: Utc::now(),
             relative_ms: 2,
         });
-        let first = rx.try_recv().unwrap();
-        match first.data {
-            EventData::Scroll { delta_y, .. } => assert_eq!(delta_y, 240),
-            _ => panic!("expected Scroll first, got {:?}", first.data),
-        }
         let second = rx.try_recv().unwrap();
         assert!(matches!(second.data, EventData::Click { .. }));
     }
@@ -2818,6 +3284,7 @@ mod tests {
             relative_ms: 0,
             app_name: None,
             window_title: None,
+            hwnd: 0,
             seq_at_keydown: Some(1),
             queued_at: Instant::now(),
         });
