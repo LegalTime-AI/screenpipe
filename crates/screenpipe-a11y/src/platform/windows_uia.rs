@@ -16,7 +16,7 @@ use parking_lot::Mutex;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, error, trace, warn};
@@ -28,8 +28,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Accessibility::{
     AutomationElementMode_Full, AutomationElementMode_None, CUIAutomation, IUIAutomation,
-    IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationTreeWalker, TreeScope_Element,
-    TreeScope_Subtree, UIA_AcceleratorKeyPropertyId, UIA_AccessKeyPropertyId,
+    IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationTreeWalker, TreeScope_Descendants,
+    TreeScope_Element, TreeScope_Subtree, UIA_AcceleratorKeyPropertyId, UIA_AccessKeyPropertyId,
     UIA_AutomationIdPropertyId, UIA_BoundingRectanglePropertyId, UIA_ClassNamePropertyId,
     UIA_ControlTypePropertyId, UIA_HasKeyboardFocusPropertyId, UIA_HelpTextPropertyId,
     UIA_IsEnabledPropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_IsPasswordPropertyId,
@@ -38,9 +38,11 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
-    MsgWaitForMultipleObjects, PeekMessageW, TranslateMessage, WindowFromPoint, MSG, PM_REMOVE,
-    QS_ALLINPUT,
+    MsgWaitForMultipleObjects, PeekMessageW, PostThreadMessageW, TranslateMessage, WindowFromPoint,
+    MSG, PM_REMOVE, QS_ALLINPUT, WM_NULL,
 };
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 
 const LOCKED_SCREEN_UIA_BACKOFF: Duration = Duration::from_millis(1000);
 
@@ -98,6 +100,61 @@ fn pause_uia_while_screen_locked(
 }
 
 /// Click position request for ElementFromPoint
+/// Focus hand-off between the input worker and the UIA thread (LegalTime 1:1 capture).
+///
+/// The worker asks for a fresh focused-element snapshot whenever focus may have moved
+/// inside a window (Tab, Enter, a click, a foreground change): it bumps `requested` and
+/// wakes the UIA thread, which refreshes the focused element (UIA IsPassword) and, for a
+/// Chromium-family browser window, whether that window is Incognito / InPrivate, then
+/// publishes `served`. Plain key presses typed after a request wait (off the hook path)
+/// until it is served, so a Tab into a web password field is seen before its first
+/// character is written.
+#[derive(Default)]
+pub struct FocusSync {
+    pub requested: AtomicU64,
+    pub served: AtomicU64,
+    /// UIA thread id (0 = no UIA thread running: requests are not made, nothing waits).
+    pub uia_thread_id: AtomicU32,
+    /// Browser top-level window -> private (Incognito / InPrivate). Absent = not checked yet.
+    pub private_windows: Mutex<HashMap<isize, bool>>,
+}
+
+impl FocusSync {
+    /// Ask for a fresh focus snapshot; returns the epoch to wait for (0 when no UIA thread).
+    pub fn request(&self) -> u64 {
+        let tid = self.uia_thread_id.load(Ordering::Acquire);
+        if tid == 0 {
+            return self.requested.load(Ordering::Acquire);
+        }
+        let epoch = self.requested.fetch_add(1, Ordering::AcqRel) + 1;
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_NULL, WPARAM(0), LPARAM(0));
+        }
+        epoch
+    }
+    pub fn current(&self) -> u64 {
+        self.requested.load(Ordering::Acquire)
+    }
+    pub fn is_served(&self, epoch: u64) -> bool {
+        self.served.load(Ordering::Acquire) >= epoch
+    }
+    pub fn private_state(&self, hwnd: isize) -> Option<bool> {
+        self.private_windows.lock().get(&hwnd).copied()
+    }
+}
+
+/// Chromium-family browsers whose Incognito / InPrivate windows keep the normal window
+/// title (Chrome 120+ dropped "Incognito" from it); detected through the profile button.
+pub fn is_chromium_browser(app_name: &str) -> bool {
+    let a = app_name.trim().to_ascii_lowercase();
+    let a = a.strip_suffix(".exe").unwrap_or(&a);
+    matches!(
+        a,
+        "chrome" | "google chrome" | "msedge" | "microsoft edge" | "brave" | "vivaldi" | "opera"
+            | "chromium" | "thorium" | "arc" | "yandex" | "browser"
+    )
+}
+
 pub struct ClickElementRequest {
     pub x: i32,
     pub y: i32,
@@ -659,6 +716,30 @@ impl UiaContext {
         }
     }
 
+    /// Whether a Chromium-family browser window is an Incognito / InPrivate window: its
+    /// profile button (views class `AvatarToolbarButton`) is named "Incognito" /
+    /// "InPrivate" (localized; matched with the shared private-title list). One
+    /// FindAll on the window (~10-20 ms measured on Chrome 159), cached per window.
+    pub(crate) fn is_private_browser_window(&self, hwnd: HWND) -> windows::core::Result<bool> {
+        unsafe {
+            let root = self.automation.ElementFromHandle(hwnd)?;
+            let cond = self.automation.CreatePropertyCondition(
+                UIA_ClassNamePropertyId,
+                &VARIANT::from(BSTR::from("AvatarToolbarButton")),
+            )?;
+            let found = root.FindAll(TreeScope_Descendants, &cond)?;
+            for i in 0..found.Length()? {
+                let el = found.GetElement(i)?;
+                if let Ok(name) = el.CurrentName() {
+                    if crate::incognito::is_title_private(&name.to_string()) {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+    }
+
     /// Get the currently focused element
     fn get_focused_element(&self) -> Option<ElementContext> {
         unsafe {
@@ -718,6 +799,7 @@ pub fn run_uia_thread(
     config: UiCaptureConfig,
     start_time: Instant,
     last_input_at_ms: Arc<AtomicU64>,
+    focus_sync: Arc<FocusSync>,
 ) {
     debug!("UIA worker thread starting");
 
@@ -807,6 +889,10 @@ pub fn run_uia_thread(
     // per wakeup (≤`FOREGROUND_FOCUS_POLL_MS` cadence) and emits zero
     // cross-process COM traffic, so unread apps never see us.
     let pending_focus = Arc::new(Mutex::new(None::<PendingFocus>));
+    // From here on the input worker may ask for focus refreshes (FocusSync::request).
+    focus_sync
+        .uia_thread_id
+        .store(unsafe { GetCurrentThreadId() }, Ordering::Release);
 
     // State for debouncing and periodic capture
     let mut last_captured_hwnd: isize = 0;
@@ -872,6 +958,12 @@ pub fn run_uia_thread(
             continue;
         }
 
+        // Focus refreshes the input worker asked for (Tab / Enter / click / window
+        // change): served right away, also while input is recent — one GetFocusedElement
+        // (+ one profile-button lookup per new browser window), same cost class as the
+        // per-click ElementFromPoint below.
+        service_focus_sync(&uia, &config, &focused_element, &focus_sync);
+
         if was_lock_paused {
             was_lock_paused = false;
             if config.capture_tree {
@@ -913,6 +1005,8 @@ pub fn run_uia_thread(
             if hwnd_val != last_seen_foreground {
                 last_seen_foreground = hwnd_val;
                 if hwnd_val != 0 {
+                    // Incognito / InPrivate check before the user types into it.
+                    classify_private_window(&uia, &config, hwnd, &focus_sync);
                     *pending_focus.lock() = Some(PendingFocus {
                         hwnd,
                         time: Instant::now(),
@@ -1082,6 +1176,66 @@ fn compute_next_timeout(
     }
 
     min_ms.max(1) // avoid 0 (which means infinite in Win32)
+}
+
+/// Serve outstanding focus requests (see [`FocusSync`]).
+fn service_focus_sync(
+    uia: &UiaContext,
+    config: &UiCaptureConfig,
+    focused_element: &Arc<Mutex<Option<ElementContext>>>,
+    focus_sync: &FocusSync,
+) {
+    let want = focus_sync.requested.load(Ordering::Acquire);
+    if want <= focus_sync.served.load(Ordering::Acquire) {
+        return;
+    }
+    let hwnd = unsafe { GetForegroundWindow() };
+    if !hwnd.is_invalid() {
+        classify_private_window(uia, config, hwnd, focus_sync);
+    }
+    refresh_focused_element(uia, config, focused_element);
+    focus_sync.served.store(want, Ordering::Release);
+}
+
+/// Record whether a Chromium-family browser window is Incognito / InPrivate (once per
+/// window). Other apps are never inspected. A UIA failure leaves it unknown, which the
+/// input worker treats as private once its wait runs out (fail closed).
+fn classify_private_window(
+    uia: &UiaContext,
+    config: &UiCaptureConfig,
+    hwnd: HWND,
+    focus_sync: &FocusSync,
+) {
+    let key = hwnd.0 as isize;
+    if focus_sync.private_windows.lock().contains_key(&key) {
+        return;
+    }
+    let (app_name, window_title, _pid) = get_window_info(hwnd);
+    if !is_chromium_browser(&app_name) {
+        return;
+    }
+    let by_title = window_title
+        .as_deref()
+        .is_some_and(crate::incognito::is_title_private);
+    let private = if by_title {
+        Ok(true)
+    } else if config.is_uia_passive(&app_name) {
+        // Never read a UIA-passive app; its title is all we have.
+        Ok(false)
+    } else {
+        uia.is_private_browser_window(hwnd)
+    };
+    match private {
+        Ok(p) => {
+            let mut map = focus_sync.private_windows.lock();
+            if map.len() > 512 {
+                map.clear();
+            }
+            map.insert(key, p);
+            debug!(app = %app_name, private = p, "a11y: browser window privacy classified");
+        }
+        Err(e) => warn!(app = %app_name, error = %e, "a11y: browser window privacy check failed"),
+    }
 }
 
 /// Refresh the shared focused-element context without walking the window tree.
