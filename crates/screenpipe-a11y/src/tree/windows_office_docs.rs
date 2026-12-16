@@ -12,7 +12,9 @@
 //!   (and the older `...\<App>\File MRU`), values `Item N` =
 //!   `[F00000000][T01DA…][O00000000]*C:\path\file.docx`.
 //! - Acrobat / Reader: `HKCU\Software\Adobe\<product>\<ver>\AVGeneral\cRecentFiles\cN`,
-//!   value `tDIPath` = `/C/path/file.pdf` (device-independent path).
+//!   device-independent path `/C/path/file.pdf` in `tDIText` (REG_SZ) and
+//!   `sDI` (ASCII/UTF-8 binary) on Acrobat 2023+ (product key "Adobe Acrobat",
+//!   version "DC", seen on Reader 26.003), or `tDIPath` on older releases.
 //!
 //! The focused window's document name (from its title) is matched against
 //! that list. Rules:
@@ -22,6 +24,10 @@
 //!   Letter.docx" in two client folders must not guess);
 //! - never temporary locations (Temp, AppData, INetCache, Outlook attachment
 //!   cache): their random folders would link unrelated work;
+//! - never a window in Protected View: Word does not add those files (e-mail
+//!   attachments, downloads) to its recent list, so a same-named file from a
+//!   client folder would be the only match and would be wrong;
+//! - never Office's untitled new-document names (Document1, Book1, ...);
 //! - only local-drive or UNC paths (no https:// cloud URLs);
 //! - the list is cached per app and re-read at most every [`REFRESH`].
 //! Any failure returns `None` and the column stays NULL, as before.
@@ -60,9 +66,16 @@ impl DocApp {
 
     fn extensions(self) -> &'static [&'static str] {
         match self {
-            Self::Word => &["docx", "doc", "docm", "dotx", "dotm", "dot", "rtf", "odt", "txt", "xml", "htm", "html", "mht", "mhtml", "pdf"],
-            Self::Excel => &["xlsx", "xls", "xlsm", "xlsb", "xltx", "xltm", "xlt", "csv", "ods", "txt", "xml"],
-            Self::PowerPoint => &["pptx", "ppt", "pptm", "ppsx", "pps", "ppsm", "potx", "potm", "odp"],
+            Self::Word => &[
+                "docx", "doc", "docm", "dotx", "dotm", "dot", "rtf", "odt", "txt", "xml", "htm",
+                "html", "mht", "mhtml", "pdf",
+            ],
+            Self::Excel => &[
+                "xlsx", "xls", "xlsm", "xlsb", "xltx", "xltm", "xlt", "csv", "ods", "txt", "xml",
+            ],
+            Self::PowerPoint => &[
+                "pptx", "ppt", "pptm", "ppsx", "pps", "ppsm", "potx", "potm", "odp",
+            ],
             Self::Acrobat => &["pdf"],
         }
     }
@@ -76,15 +89,24 @@ pub(crate) fn title_doc_name(app: DocApp, title: &str) -> Option<String> {
     let t = title.trim();
     let name = match app {
         DocApp::Word | DocApp::Excel | DocApp::PowerPoint => {
+            if is_protected_view(t) {
+                return None;
+            }
             let suffix = match app {
                 DocApp::Word => "word",
                 DocApp::Excel => "excel",
                 _ => "powerpoint",
             };
-            strip_brackets(&strip_app_suffix(t, suffix)?)
+            let name = strip_brackets(&strip_app_suffix(t, suffix)?);
+            if is_protected_view(&name) {
+                return None;
+            }
+            name
         }
         DocApp::Acrobat => {
-            let lower = t.to_lowercase();
+            // ASCII lowercase keeps byte offsets valid for slicing `t`
+            // (full Unicode lowercasing can change lengths, e.g. "İ").
+            let lower = t.to_ascii_lowercase();
             let idx = ["adobe acrobat", "acrobat reader", "adobe reader"]
                 .iter()
                 .filter_map(|m| lower.rfind(m))
@@ -105,6 +127,36 @@ pub(crate) fn title_doc_name(app: DocApp, title: &str) -> Option<String> {
     }
 }
 
+/// Office's Protected View status segment ("Memo  -  Protected View"), in
+/// the UI languages most likely at US / UK / EU firms. Also matched inside
+/// brackets, before [`strip_brackets`] drops them.
+fn is_protected_view(name: &str) -> bool {
+    const PV: [&str; 8] = [
+        "protected view",
+        "geschützte ansicht",
+        "mode protégé",
+        "vista protegida",
+        "modo de exibição protegido",
+        "visualização protegida",
+        "visualizzazione protetta",
+        "beveiligde weergave",
+    ];
+    let lower = name.to_lowercase();
+    PV.iter().any(|p| lower.contains(p))
+}
+
+/// Office's names for a new, never-saved document ("Document1", "Book12",
+/// "Presentation3"). A recent file with that name is some older saved copy,
+/// not this window.
+fn is_untitled_office_name(name: &str) -> bool {
+    let lower = name.trim().to_lowercase();
+    ["document", "book", "presentation"].iter().any(|p| {
+        lower
+            .strip_prefix(p)
+            .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()))
+    })
+}
+
 /// "Deed of Trust - Word (Unlicensed Product)" -> "Deed of Trust".
 fn strip_app_suffix(title: &str, app_word: &str) -> Option<String> {
     let mut t = title.trim_end().to_string();
@@ -112,12 +164,12 @@ fn strip_app_suffix(title: &str, app_word: &str) -> Option<String> {
     if t.ends_with(')') {
         if let Some(open) = t.rfind('(') {
             let before = t[..open].trim_end();
-            if before.to_lowercase().ends_with(app_word) {
+            if before.to_ascii_lowercase().ends_with(app_word) {
                 t = before.to_string();
             }
         }
     }
-    let lower = t.to_lowercase();
+    let lower = t.to_ascii_lowercase();
     for app in [format!("microsoft {app_word}"), app_word.to_string()] {
         if lower.ends_with(&app) {
             let head = t[..t.len() - app.len()].trim_end();
@@ -208,13 +260,20 @@ pub(crate) fn acrobat_di_to_windows(di: &str) -> Option<String> {
     if drive.len() != 1 || !drive.chars().all(|c| c.is_ascii_alphabetic()) || tail.is_empty() {
         return None;
     }
-    Some(format!("{}:\\{}", drive.to_ascii_uppercase(), tail.replace('/', "\\")))
+    Some(format!(
+        "{}:\\{}",
+        drive.to_ascii_uppercase(),
+        tail.replace('/', "\\")
+    ))
 }
 
 /// Only real, non-temporary local or UNC paths.
 pub(crate) fn is_usable_path(p: &str) -> bool {
     let b = p.as_bytes();
-    let local = b.len() > 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/');
+    let local = b.len() > 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && (b[2] == b'\\' || b[2] == b'/');
     let unc = p.starts_with(r"\\") && !p.starts_with(r"\\?\") && p.len() > 4;
     if !(local || unc) {
         return false;
@@ -243,6 +302,9 @@ fn file_name(p: &str) -> &str {
 /// location.
 pub(crate) fn match_recent(app: DocApp, paths: &[String], name: &str) -> Option<String> {
     for cand in name_candidates(name) {
+        if app != DocApp::Acrobat && is_untitled_office_name(&cand) {
+            return None;
+        }
         match match_exact(app, paths, &cand) {
             Hit::None => continue,
             Hit::Ambiguous => return None,
@@ -300,25 +362,24 @@ struct CacheEntry {
 static CACHE: Mutex<Option<HashMap<DocApp, CacheEntry>>> = Mutex::new(None);
 
 fn recent_paths(app: DocApp) -> Vec<String> {
-    if let Ok(mut g) = CACHE.lock() {
-        let m = g.get_or_insert_with(HashMap::new);
-        if let Some(e) = m.get(&app) {
-            if e.at.elapsed() < REFRESH {
-                return e.paths.clone();
-            }
+    // A poisoned lock (a panic elsewhere while holding it) must not disable
+    // paths for the rest of the session: take the data anyway.
+    let mut g = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let m = g.get_or_insert_with(HashMap::new);
+    if let Some(e) = m.get(&app) {
+        if e.at.elapsed() < REFRESH {
+            return e.paths.clone();
         }
-        let paths = read_recent(app);
-        m.insert(
-            app,
-            CacheEntry {
-                at: Instant::now(),
-                paths: paths.clone(),
-            },
-        );
-        paths
-    } else {
-        Vec::new()
     }
+    let paths = read_recent(app);
+    m.insert(
+        app,
+        CacheEntry {
+            at: Instant::now(),
+            paths: paths.clone(),
+        },
+    );
+    paths
 }
 
 #[cfg(target_os = "windows")]
@@ -331,18 +392,39 @@ fn read_recent(_app: DocApp) -> Vec<String> {
     Vec::new()
 }
 
+/// True for the apps this module resolves (Word, Excel, PowerPoint, Acrobat /
+/// Reader). Takes the process name with or without `.exe`, any case.
+pub(crate) fn is_office_doc_app(app_name: &str) -> bool {
+    DocApp::from_app(&app_name.to_lowercase()).is_some()
+}
+
 /// Full path of the document shown in this Office / Acrobat window, from the
 /// app's own recent-files list. Never panics.
 pub(crate) fn resolve_office_doc_path(app_lower: &str, window_title: &str) -> Option<String> {
     let app = DocApp::from_app(app_lower)?;
     let title = window_title.to_string();
-    std::panic::catch_unwind(move || {
-        let name = title_doc_name(app, &title)?;
+    let outcome = std::panic::catch_unwind(move || {
+        let Some(name) = title_doc_name(app, &title) else {
+            return (None, "no document name in title", 0);
+        };
         let paths = recent_paths(app);
-        match_recent(app, &paths, &name)
-    })
-    .ok()
-    .flatten()
+        let n = paths.len();
+        match match_recent(app, &paths, &name) {
+            Some(p) => (Some(p), "matched", n),
+            None => (None, "no single usable recent-file match", n),
+        }
+    });
+    match outcome {
+        Ok((path, why, n)) => {
+            // No title or path in the log: reason and list size only.
+            tracing::debug!(app = ?app, recent_entries = n, "office doc path: {}", why);
+            path
+        }
+        Err(_) => {
+            tracing::debug!(app = ?app, "office doc path: panic caught, no path");
+            None
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -385,7 +467,16 @@ mod reg {
             let mut buf = [0u16; 256];
             let mut len = buf.len() as u32;
             let r = unsafe {
-                RegEnumKeyExW(k.0, i, PWSTR(buf.as_mut_ptr()), &mut len, None, PWSTR::null(), None, None)
+                RegEnumKeyExW(
+                    k.0,
+                    i,
+                    PWSTR(buf.as_mut_ptr()),
+                    &mut len,
+                    None,
+                    PWSTR::null(),
+                    None,
+                    None,
+                )
             };
             if r == ERROR_NO_MORE_ITEMS || r != ERROR_SUCCESS {
                 break;
@@ -428,11 +519,22 @@ mod reg {
             let s = if ty == REG_SZ || ty == REG_EXPAND_SZ {
                 utf16(&data)
             } else if ty == REG_BINARY {
-                // Acrobat stores some strings as binary ASCII or UTF-16.
-                if data.len() >= 2 && data.len() % 2 == 0 && data[1] == 0 {
+                // Acrobat stores some strings as binary ASCII/UTF-8 (sDI, NUL
+                // terminated) or UTF-16 (BE with a BOM, or LE).
+                if data.len() >= 2 && data[0] == 0xFE && data[1] == 0xFF {
+                    let w: Vec<u16> = data[2..]
+                        .chunks_exact(2)
+                        .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                        .collect();
+                    String::from_utf16_lossy(&w)
+                        .trim_end_matches('\0')
+                        .to_string()
+                } else if data.len() >= 2 && data.len() % 2 == 0 && data[1] == 0 {
                     utf16(&data)
                 } else {
-                    String::from_utf8_lossy(&data).trim_end_matches('\0').to_string()
+                    String::from_utf8_lossy(&data)
+                        .trim_end_matches('\0')
+                        .to_string()
                 }
             } else {
                 continue;
@@ -443,13 +545,20 @@ mod reg {
     }
 
     fn utf16(b: &[u8]) -> String {
-        let w: Vec<u16> = b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
-        String::from_utf16_lossy(&w).trim_end_matches('\0').to_string()
+        let w: Vec<u16> = b
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&w)
+            .trim_end_matches('\0')
+            .to_string()
     }
 
     fn office_mru_items(k: &Key, out: &mut Vec<String>) {
         for (n, v) in values(k) {
-            if n.to_lowercase().starts_with("item") && !n.to_lowercase().starts_with("item metadata") {
+            if n.to_lowercase().starts_with("item")
+                && !n.to_lowercase().starts_with("item metadata")
+            {
                 if let Some(p) = parse_office_mru_value(&v) {
                     out.push(p);
                 }
@@ -482,7 +591,8 @@ mod reg {
             }
             DocApp::Acrobat => {
                 for product in ["Adobe Acrobat", "Acrobat Reader"] {
-                    let Some(pk) = open(HKEY_CURRENT_USER, &format!(r"Software\Adobe\{product}")) else {
+                    let Some(pk) = open(HKEY_CURRENT_USER, &format!(r"Software\Adobe\{product}"))
+                    else {
                         continue;
                     };
                     for ver in subkeys(&pk) {
@@ -492,7 +602,11 @@ mod reg {
                         for c in subkeys(&rf).into_iter().take(MAX_ENTRIES) {
                             if let Some(ck) = open(rf.0, &c) {
                                 for (n, v) in values(&ck) {
-                                    if n.eq_ignore_ascii_case("tDIPath") {
+                                    // tDIText / sDI: Acrobat 2023+; tDIPath: older.
+                                    if ["tDIPath", "tDIText", "sDI"]
+                                        .iter()
+                                        .any(|k| n.eq_ignore_ascii_case(k))
+                                    {
                                         if let Some(p) = acrobat_di_to_windows(&v) {
                                             out.push(p);
                                         }
@@ -529,31 +643,106 @@ mod tests {
     fn office_titles() {
         let w = |t| title_doc_name(DocApp::Word, t);
         assert_eq!(w("Deed of Trust - Word").as_deref(), Some("Deed of Trust"));
-        assert_eq!(w("Deed of Trust - Word (Unlicensed Product)").as_deref(), Some("Deed of Trust"));
-        assert_eq!(w("Deed of Trust [Compatibility Mode] - Word").as_deref(), Some("Deed of Trust"));
-        assert_eq!(w("Deed of Trust  -  Compatibility Mode - Microsoft Word").as_deref(), Some("Deed of Trust  -  Compatibility Mode"));
+        assert_eq!(
+            w("Deed of Trust - Word (Unlicensed Product)").as_deref(),
+            Some("Deed of Trust")
+        );
+        assert_eq!(
+            w("Deed of Trust [Compatibility Mode] - Word").as_deref(),
+            Some("Deed of Trust")
+        );
+        assert_eq!(
+            w("Deed of Trust  -  Compatibility Mode - Microsoft Word").as_deref(),
+            Some("Deed of Trust  -  Compatibility Mode")
+        );
         assert_eq!(
             w("Deed of Trust  -  Last saved by user  -  Compatibility Mode - Word").as_deref(),
             Some("Deed of Trust  -  Last saved by user  -  Compatibility Mode")
         );
-        assert_eq!(w("Deed of Trust.docx - Microsoft Word").as_deref(), Some("Deed of Trust.docx"));
-        assert_eq!(w("Smith - Jones Lease - Word").as_deref(), Some("Smith - Jones Lease"));
+        assert_eq!(
+            w("Deed of Trust.docx - Microsoft Word").as_deref(),
+            Some("Deed of Trust.docx")
+        );
+        assert_eq!(
+            w("Smith - Jones Lease - Word").as_deref(),
+            Some("Smith - Jones Lease")
+        );
         assert_eq!(w("Word"), None);
+        assert_eq!(
+            w("Temp Memo  -  Protected View - Word"),
+            None,
+            "protected view"
+        );
+        assert_eq!(
+            w("Temp Memo  -  Protected View  -  Last saved by user - Word"),
+            None
+        );
+        assert_eq!(w("Memo [Protected View] - Word"), None);
+        assert_eq!(w("Memo  -  Geschützte Ansicht - Word"), None);
+        assert_eq!(x_title("Ledger  -  Protected View - Excel"), None);
         assert_eq!(w("Deed of Trust - Excel"), None);
         let x = |t| title_doc_name(DocApp::Excel, t);
-        assert_eq!(x("Billing Ledger.xlsx - Excel").as_deref(), Some("Billing Ledger.xlsx"));
-        assert_eq!(x("Billing Ledger - Excel (Product Activation Failed)").as_deref(), Some("Billing Ledger"));
+        assert_eq!(
+            x("Billing Ledger.xlsx - Excel").as_deref(),
+            Some("Billing Ledger.xlsx")
+        );
+        assert_eq!(
+            x("Billing Ledger - Excel (Product Activation Failed)").as_deref(),
+            Some("Billing Ledger")
+        );
         let p = |t| title_doc_name(DocApp::PowerPoint, t);
-        assert_eq!(p("Closing Deck - PowerPoint").as_deref(), Some("Closing Deck"));
-        assert_eq!(p("PowerPoint Slide Show - Closing Deck - PowerPoint").as_deref(), Some("PowerPoint Slide Show - Closing Deck"));
+        assert_eq!(
+            p("Closing Deck - PowerPoint").as_deref(),
+            Some("Closing Deck")
+        );
+        assert_eq!(
+            p("PowerPoint Slide Show - Closing Deck - PowerPoint").as_deref(),
+            Some("PowerPoint Slide Show - Closing Deck")
+        );
+    }
+
+    fn x_title(t: &str) -> Option<String> {
+        title_doc_name(DocApp::Excel, t)
+    }
+
+    #[test]
+    fn untitled_names() {
+        let paths: Vec<String> = vec![
+            r"C:\Clients\Acme\Document1.docx".into(),
+            r"C:\Clients\Acme\Book1.xlsx".into(),
+            r"C:\Clients\Acme\Presentation2.pptx".into(),
+            r"C:\Clients\Acme\Book of Wills.docx".into(),
+        ];
+        assert_eq!(match_recent(DocApp::Word, &paths, "Document1"), None);
+        assert_eq!(match_recent(DocApp::Excel, &paths, "Book1"), None);
+        assert_eq!(
+            match_recent(DocApp::PowerPoint, &paths, "Presentation2"),
+            None
+        );
+        assert_eq!(
+            match_recent(DocApp::Word, &paths, "Book of Wills").as_deref(),
+            Some(r"C:\Clients\Acme\Book of Wills.docx")
+        );
+        assert!(is_office_doc_app("WINWORD.EXE"));
+        assert!(is_office_doc_app("Acrobat.exe"));
+        assert!(!is_office_doc_app("chrome.exe"));
     }
 
     #[test]
     fn acrobat_titles() {
         let a = |t| title_doc_name(DocApp::Acrobat, t);
-        assert_eq!(a("Lease.pdf - Adobe Acrobat Reader (64-bit)").as_deref(), Some("Lease.pdf"));
-        assert_eq!(a("Lease.pdf - Adobe Acrobat Pro (64-bit)").as_deref(), Some("Lease.pdf"));
-        assert_eq!(a("Lease.pdf (SECURED) - Adobe Acrobat Reader").as_deref(), Some("Lease.pdf (SECURED)"));
+        assert_eq!(
+            a("Lease.pdf - Adobe Acrobat Reader (64-bit)").as_deref(),
+            Some("Lease.pdf")
+        );
+        assert_eq!(
+            a("Lease.pdf - Adobe Acrobat Pro (64-bit)").as_deref(),
+            Some("Lease.pdf")
+        );
+        assert_eq!(
+            a("Lease.pdf (SECURED) - Adobe Acrobat Reader").as_deref(),
+            Some("Lease.pdf (SECURED)")
+        );
         assert_eq!(a("Adobe Acrobat Reader (64-bit)"), None);
         assert_eq!(a("Lease.pdf"), None);
     }
@@ -568,19 +757,34 @@ mod tests {
                 "Deed of Trust".to_string()
             ]
         );
-        assert_eq!(name_candidates("Smith-Jones"), vec!["Smith-Jones".to_string()]);
+        assert_eq!(
+            name_candidates("Smith-Jones"),
+            vec!["Smith-Jones".to_string()]
+        );
     }
 
     #[test]
     fn mru_values() {
         assert_eq!(
-            parse_office_mru_value("[F00000000][T01DA1C2B3C4D5E6F][O00000000]*C:\\Clients\\Acme\\Deed.docx").as_deref(),
+            parse_office_mru_value(
+                "[F00000000][T01DA1C2B3C4D5E6F][O00000000]*C:\\Clients\\Acme\\Deed.docx"
+            )
+            .as_deref(),
             Some("C:\\Clients\\Acme\\Deed.docx")
         );
-        assert_eq!(parse_office_mru_value("C:\\x.docx").as_deref(), Some("C:\\x.docx"));
+        assert_eq!(
+            parse_office_mru_value("C:\\x.docx").as_deref(),
+            Some("C:\\x.docx")
+        );
         assert_eq!(parse_office_mru_value("[F00000000]"), None);
-        assert_eq!(acrobat_di_to_windows("/C/Clients/Acme/Lease.pdf").as_deref(), Some("C:\\Clients\\Acme\\Lease.pdf"));
-        assert_eq!(acrobat_di_to_windows("//fs01/Matters/Lease.pdf").as_deref(), Some("\\\\fs01\\Matters\\Lease.pdf"));
+        assert_eq!(
+            acrobat_di_to_windows("/C/Clients/Acme/Lease.pdf").as_deref(),
+            Some("C:\\Clients\\Acme\\Lease.pdf")
+        );
+        assert_eq!(
+            acrobat_di_to_windows("//fs01/Matters/Lease.pdf").as_deref(),
+            Some("\\\\fs01\\Matters\\Lease.pdf")
+        );
         assert_eq!(acrobat_di_to_windows("/Cloud/x.pdf"), None);
         assert_eq!(acrobat_di_to_windows("relative.pdf"), None);
     }
@@ -599,20 +803,49 @@ mod tests {
         .iter()
         .map(|s| s.to_string())
         .collect();
-        assert_eq!(match_recent(DocApp::Word, &paths, "Deed of Trust").as_deref(), Some(r"C:\Clients\Acme\Deed of Trust.docx"));
-        assert_eq!(match_recent(DocApp::Word, &paths, "Deed of Trust.docx").as_deref(), Some(r"C:\Clients\Acme\Deed of Trust.docx"));
-        assert_eq!(match_recent(DocApp::Word, &paths, "Engagement Letter"), None, "ambiguous");
+        assert_eq!(
+            match_recent(DocApp::Word, &paths, "Deed of Trust").as_deref(),
+            Some(r"C:\Clients\Acme\Deed of Trust.docx")
+        );
+        assert_eq!(
+            match_recent(DocApp::Word, &paths, "Deed of Trust.docx").as_deref(),
+            Some(r"C:\Clients\Acme\Deed of Trust.docx")
+        );
+        assert_eq!(
+            match_recent(DocApp::Word, &paths, "Engagement Letter"),
+            None,
+            "ambiguous"
+        );
         assert_eq!(match_recent(DocApp::Word, &paths, "Memo"), None, "temp");
         assert_eq!(match_recent(DocApp::Word, &paths, "Brief"), None, "url");
         assert_eq!(match_recent(DocApp::Word, &paths, "Unsaved"), None);
-        assert_eq!(match_recent(DocApp::Acrobat, &paths, "Lease.pdf").as_deref(), Some(r"\\fs01\Matters\Delta\Lease.pdf"));
-        assert_eq!(match_recent(DocApp::Excel, &paths, "Deed of Trust"), None, "wrong app extension");
         assert_eq!(
-            match_recent(DocApp::Word, &paths, "Deed of Trust  -  Last saved by user  -  Compatibility Mode").as_deref(),
+            match_recent(DocApp::Acrobat, &paths, "Lease.pdf").as_deref(),
+            Some(r"\\fs01\Matters\Delta\Lease.pdf")
+        );
+        assert_eq!(
+            match_recent(DocApp::Excel, &paths, "Deed of Trust"),
+            None,
+            "wrong app extension"
+        );
+        assert_eq!(
+            match_recent(
+                DocApp::Word,
+                &paths,
+                "Deed of Trust  -  Last saved by user  -  Compatibility Mode"
+            )
+            .as_deref(),
             Some(r"C:\Clients\Acme\Deed of Trust.docx")
         );
-        assert_eq!(match_recent(DocApp::Word, &paths, "Engagement Letter - Read-Only"), None, "ambiguous after strip");
-        let dashed: Vec<String> = vec![r"C:\Clients\Smith - Jones Lease.docx".into(), r"C:\Clients\Smith.docx".into()];
+        assert_eq!(
+            match_recent(DocApp::Word, &paths, "Engagement Letter - Read-Only"),
+            None,
+            "ambiguous after strip"
+        );
+        let dashed: Vec<String> = vec![
+            r"C:\Clients\Smith - Jones Lease.docx".into(),
+            r"C:\Clients\Smith.docx".into(),
+        ];
         assert_eq!(
             match_recent(DocApp::Word, &dashed, "Smith - Jones Lease - Saved").as_deref(),
             Some(r"C:\Clients\Smith - Jones Lease.docx"),
