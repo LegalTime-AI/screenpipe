@@ -125,8 +125,7 @@ impl ScrollBuffer {
                     || now.duration_since(b.last_tick).as_millis() as u64
                         >= self.gap_timeout_ms
                     || now.duration_since(b.started).as_millis() as u64 >= self.max_burst_ms
-                    || reverses(b.dir_x, delta_x)
-                    || reverses(b.dir_y, delta_y) =>
+                    || reverses_dominant(b, delta_x, delta_y) =>
             {
                 self.flush()
             }
@@ -241,6 +240,17 @@ fn reverses(dir: i8, delta: i16) -> bool {
     dir != 0 && delta != 0 && delta.signum() as i8 != dir
 }
 
+/// Direction check on the tick's DOMINANT axis only: trackpad ticks carry
+/// small cross-axis jitter (e.g. dx ±1 while scrolling vertically), which must
+/// not split a gesture; a real reversal moves the main axis the other way.
+fn reverses_dominant(b: &Burst, delta_x: i16, delta_y: i16) -> bool {
+    if delta_y.unsigned_abs() >= delta_x.unsigned_abs() {
+        reverses(b.dir_y, delta_y)
+    } else {
+        reverses(b.dir_x, delta_x)
+    }
+}
+
 impl Default for ScrollBuffer {
     fn default() -> Self {
         Self::new()
@@ -353,6 +363,16 @@ mod tests {
         assert_eq!((down.delta_x, down.delta_y), (0, -30));
         let up = buf.flush().expect("up burst");
         assert_eq!((up.delta_x, up.delta_y), (0, 25));
+    }
+
+    #[test]
+    fn cross_axis_jitter_does_not_split() {
+        let mut buf = ScrollBuffer::new();
+        assert!(tick(&mut buf, 1, -10, "Arc").is_none());
+        assert!(tick(&mut buf, -1, -8, "Arc").is_none());
+        assert!(tick(&mut buf, 1, -6, "Arc").is_none());
+        let f = buf.flush().expect("one gesture");
+        assert_eq!((f.delta_x, f.delta_y), (1, -24));
     }
 
     #[test]
