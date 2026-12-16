@@ -997,20 +997,93 @@ struct InputWorker {
     focused_element: Arc<Mutex<Option<ElementContext>>>,
     text_buf: String,
     last_text_time: Option<Instant>,
+    /// App/window the buffered burst was typed into. A burst never spans two
+    /// targets: a change of target flushes it first, so each text row belongs
+    /// to one document/thread and carries its app and window.
+    text_app: Option<String>,
+    text_window: Option<String>,
+    /// Event time of the last keystroke in the buffered burst (the row's time).
+    text_last_ts: Option<chrono::DateTime<Utc>>,
+    /// The burst was (at least partly) typed into a password field: dropped,
+    /// never emitted (DPA v6 Cloud 7.10(e)).
+    text_password: bool,
+    /// When the focused control was last checked for a password field.
+    text_password_checked: Option<Instant>,
+    /// Is the focused control a password field? (Win32 ES_PASSWORD edit, or
+    /// UIA IsPassword where UIA reads are allowed for the app.) Injected so
+    /// tests do not touch the real desktop.
+    password_check: Box<dyn FnMut(&UiCaptureConfig, &str) -> bool>,
+    /// Read the foreground window's current title for each input event (the
+    /// app observer only re-reads a title when the foreground HWND changes, so
+    /// a renamed window — Notepad tab, "*" unsaved marker, browser tab — kept
+    /// its old title on typed rows). Off in unit tests.
+    fresh_titles: bool,
     scroll_aggregator: Option<ScrollAggregator>,
     pending_clipboard: Vec<PendingClipboard>,
     last_drops_seen: u64,
     last_drop_log: Option<Instant>,
 }
 
+/// Keys that are never a row on their own: modifiers and lock keys. They are
+/// recorded as part of the combo they modify (Ctrl+S), not as "Shift" noise.
+fn is_modifier_or_lock_key(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x10 | 0x11 | 0x12 // Shift, Ctrl, Alt
+            | 0xA0..=0xA5 // L/R Shift, Ctrl, Alt
+            | 0x5B | 0x5C // L/R Win
+            | 0x14 | 0x90 | 0x91 // CapsLock, NumLock, ScrollLock
+    )
+}
+
+/// How often a burst re-checks whether the focused control is a password field.
+const PASSWORD_RECHECK_MS: u64 = 750;
+
 impl InputWorker {
+    /// Start or continue a typing burst for the current target, and keep its
+    /// password flag current. Returns false when the keystroke must not be
+    /// buffered (password field).
+    fn begin_or_continue_burst(
+        &mut self,
+        app_name: &Option<String>,
+        window_title: &Option<String>,
+    ) -> bool {
+        if !self.text_buf.is_empty()
+            && (self.text_app != *app_name || self.text_window != *window_title)
+        {
+            flush_text_buffer(self);
+        }
+        let app = app_name.clone().unwrap_or_default();
+        let due = self.text_buf.is_empty()
+            || self
+                .text_password_checked
+                .map_or(true, |t| t.elapsed().as_millis() as u64 >= PASSWORD_RECHECK_MS);
+        if due && self.config.skip_password_fields {
+            let pw = (self.password_check)(&self.config, &app);
+            self.text_password_checked = Some(Instant::now());
+            if self.text_buf.is_empty() {
+                self.text_password = pw;
+            } else if pw {
+                self.text_password = true;
+            }
+        }
+        if self.text_buf.is_empty() {
+            self.text_app = app_name.clone();
+            self.text_window = window_title.clone();
+        }
+        !self.text_password
+    }
+
     /// Blocking locks are fine here — the app observer holds these only briefly
     /// and this thread does not gate input dispatch.
     fn resolve_app_window(&self) -> (Option<String>, Option<String>) {
-        (
-            self.current_app.lock().clone(),
-            self.current_window.lock().clone(),
-        )
+        let app = self.current_app.lock().clone();
+        let window = if self.fresh_titles {
+            foreground_title().or_else(|| self.current_window.lock().clone())
+        } else {
+            self.current_window.lock().clone()
+        };
+        (app, window)
     }
 
     fn emit_key_event(
@@ -1057,6 +1130,14 @@ impl InputWorker {
                     return;
                 }
 
+                // A burst typed into another app/window is complete: emit it
+                // before anything from the new target.
+                if !self.text_buf.is_empty()
+                    && (self.text_app != app_name || self.text_window != window_title)
+                {
+                    flush_text_buffer(self);
+                }
+
                 // Clipboard combos (Ctrl+C/X/V): queue a deferred read. The
                 // content is fetched once the copy lands — see clipboard_read_due.
                 if mods & 0x02 != 0 && self.config.capture_clipboard {
@@ -1067,6 +1148,8 @@ impl InputWorker {
                         _ => None,
                     };
                     if let Some(operation) = op {
+                        // Typed text before a paste stays before it.
+                        flush_text_buffer(self);
                         self.pending_clipboard.push(PendingClipboard {
                             operation,
                             timestamp,
@@ -1080,8 +1163,16 @@ impl InputWorker {
                     }
                 }
 
-                // Key events for shortcuts (Ctrl or Win held)
-                if mods & 0x0A != 0 {
+                // A bare modifier or lock key is not an action of its own.
+                if is_modifier_or_lock_key(vk_code) {
+                    return;
+                }
+
+                // Shortcuts (Ctrl, Alt or Win held): a named command key
+                // (Ctrl+S, Ctrl+Z, Alt+F4). The burst before it is emitted
+                // first so rows keep the order the user typed them in.
+                if mods & 0x0E != 0 {
+                    flush_text_buffer(self);
                     if self.config.capture_keystrokes {
                         self.emit_key_event(
                             vk_code,
@@ -1094,24 +1185,79 @@ impl InputWorker {
                     }
                 } else if self.config.capture_text {
                     // Aggregate text input
-                    if let Some(c) = vk_to_char(vk_code, mods, caps_on) {
-                        if c == '\x08' {
-                            // Backspace
-                            self.text_buf.pop();
-                        } else {
-                            self.text_buf.push(c);
+                    match vk_to_char(vk_code, mods, caps_on) {
+                        Some('\x08') => {
+                            if !self.text_buf.is_empty() {
+                                // Backspace inside the burst edits the burst.
+                                self.text_buf.pop();
+                                self.last_text_time = Some(Instant::now());
+                                self.text_last_ts = Some(timestamp);
+                            } else if self.config.capture_keystrokes {
+                                // Backspace after the burst was emitted: a key
+                                // row, so the reader can undo the last char
+                                // of the previous row in this window.
+                                let allowed = !self.config.skip_password_fields
+                                    || !(self.password_check)(
+                                        &self.config,
+                                        app_name.as_deref().unwrap_or_default(),
+                                    );
+                                if allowed {
+                                    self.emit_key_event(
+                                        vk_code,
+                                        mods,
+                                        timestamp,
+                                        relative_ms,
+                                        app_name,
+                                        window_title,
+                                    );
+                                }
+                            }
                         }
-                        self.last_text_time = Some(Instant::now());
-                    } else if self.config.capture_keystrokes {
-                        // Unknown key, record as key event
-                        self.emit_key_event(
-                            vk_code,
-                            mods,
-                            timestamp,
-                            relative_ms,
-                            app_name,
-                            window_title,
-                        );
+                        Some(c) => {
+                            if self.begin_or_continue_burst(&app_name, &window_title) {
+                                self.text_buf.push(c);
+                            } else {
+                                // Password field: the burst is dropped on flush;
+                                // keep it open so the whole field stays out.
+                                self.text_buf.push('\0');
+                            }
+                            self.last_text_time = Some(Instant::now());
+                            self.text_last_ts = Some(timestamp);
+                            if c == '\n' || c == '\t' {
+                                // Enter and Tab are command keys too (send,
+                                // submit, next field): a named key row; the
+                                // text keeps its line break / tab.
+                                if self.config.capture_keystrokes {
+                                    self.emit_key_event(
+                                        vk_code,
+                                        mods,
+                                        timestamp,
+                                        relative_ms,
+                                        app_name.clone(),
+                                        window_title.clone(),
+                                    );
+                                }
+                                if c == '\t' {
+                                    // Tab moves focus between fields (user name
+                                    // -> password): end the burst so the next
+                                    // field gets its own password check.
+                                    flush_text_buffer(self);
+                                }
+                            }
+                        }
+                        None => {
+                            if self.config.capture_keystrokes {
+                                // Delete, Esc, arrows, F-keys, Home/End...: named key row.
+                                self.emit_key_event(
+                                    vk_code,
+                                    mods,
+                                    timestamp,
+                                    relative_ms,
+                                    app_name,
+                                    window_title,
+                                );
+                            }
+                        }
                     }
                 } else if self.config.capture_keystrokes {
                     self.emit_key_event(
@@ -1140,6 +1286,10 @@ impl InputWorker {
                 ) {
                     return;
                 }
+
+                // A click can move focus to another field or document: the
+                // typing burst before it is complete.
+                flush_text_buffer(self);
 
                 // A click interrupts any in-flight scroll run — flush it first
                 // so emitted event order matches user action order.
@@ -1384,16 +1534,122 @@ impl InputWorker {
 }
 
 fn flush_text_buffer(state: &mut InputWorker) {
+    let password = std::mem::take(&mut state.text_password);
+    let app_name = state.text_app.take();
+    let window_title = state.text_window.take();
+    let ts = state.text_last_ts.take();
+    state.text_password_checked = None;
     if !state.text_buf.is_empty() {
         let content = std::mem::take(&mut state.text_buf);
+        state.last_text_time = None;
+        if password {
+            // Typed into a password field: never stored.
+            debug!("a11y: typing burst in a password field dropped");
+            return;
+        }
+        let content: String = content.chars().filter(|c| *c != '\0').collect();
+        if content.is_empty() {
+            return;
+        }
         let text = if state.config.apply_pii_removal {
             remove_pii(&content)
         } else {
             content
         };
-        let event = UiEvent::text(Utc::now(), state.start.elapsed().as_millis() as u64, text);
+        let mut event = UiEvent::text(
+            ts.unwrap_or_else(Utc::now),
+            state.start.elapsed().as_millis() as u64,
+            text,
+        );
+        event.app_name = app_name;
+        event.window_title = window_title;
         let _ = state.tx.try_send(event);
-        state.last_text_time = None;
+    }
+}
+
+/// Current title of the foreground window (pure Win32; for another process's
+/// window GetWindowTextW reads the cached caption without sending it a
+/// message, so a hung app cannot block the input worker). None for transient
+/// shell windows and untitled windows.
+fn foreground_title() -> Option<String> {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() || is_transient_shell_window(hwnd) {
+            return None;
+        }
+        let mut buf = [0u16; 512];
+        let len = GetWindowTextW(hwnd, &mut buf);
+        if len > 0 {
+            Some(String::from_utf16_lossy(&buf[..len as usize]))
+        } else {
+            None
+        }
+    }
+}
+
+/// Is the focused control a password field? Win32 first (a classic Edit with
+/// ES_PASSWORD, no cross-process call), then UIA IsPassword (browsers, WPF,
+/// UWP) unless the app is UIA-passive. Runs on the input worker, never on the
+/// hook path.
+struct PasswordProbe {
+    uia: Option<windows::Win32::UI::Accessibility::IUIAutomation>,
+    tried: bool,
+}
+
+impl PasswordProbe {
+    fn new() -> Self {
+        Self {
+            uia: None,
+            tried: false,
+        }
+    }
+
+    fn is_password(&mut self, config: &UiCaptureConfig, app_name: &str) -> bool {
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+        };
+        use windows::Win32::UI::Accessibility::CUIAutomation;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetGUIThreadInfo, GetWindowLongW, GUITHREADINFO, GWL_STYLE,
+        };
+        const ES_PASSWORD_STYLE: u32 = 0x0020;
+        unsafe {
+            let fg = GetForegroundWindow();
+            if !fg.is_invalid() {
+                let tid = GetWindowThreadProcessId(fg, None);
+                let mut gti = GUITHREADINFO {
+                    cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                    ..Default::default()
+                };
+                if tid != 0 && GetGUIThreadInfo(tid, &mut gti).is_ok() && !gti.hwndFocus.is_invalid()
+                {
+                    let mut class_buf = [0u16; 64];
+                    let n = GetClassNameW(gti.hwndFocus, &mut class_buf);
+                    let class = String::from_utf16_lossy(&class_buf[..n.max(0) as usize])
+                        .to_ascii_lowercase();
+                    let style = GetWindowLongW(gti.hwndFocus, GWL_STYLE) as u32;
+                    if class.contains("edit") && style & ES_PASSWORD_STYLE != 0 {
+                        return true;
+                    }
+                }
+            }
+            if config.is_uia_passive(app_name) {
+                return false;
+            }
+            if self.uia.is_none() && !self.tried {
+                self.tried = true;
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                self.uia = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+            }
+            if let Some(ref uia) = self.uia {
+                if let Ok(el) = uia.GetFocusedElement() {
+                    if let Ok(b) = el.CurrentIsPassword() {
+                        return b.as_bool();
+                    }
+                }
+            }
+            false
+        }
     }
 }
 
@@ -1421,6 +1677,16 @@ fn run_input_worker(
         focused_element,
         text_buf: String::new(),
         last_text_time: None,
+        text_app: None,
+        text_window: None,
+        text_last_ts: None,
+        text_password: false,
+        text_password_checked: None,
+        password_check: {
+            let mut probe = PasswordProbe::new();
+            Box::new(move |config: &UiCaptureConfig, app: &str| probe.is_password(config, app))
+        },
+        fresh_titles: true,
         scroll_aggregator: None,
         pending_clipboard: Vec::new(),
         last_drops_seen: 0,
@@ -1770,6 +2036,13 @@ fn vk_to_char(vk: u16, mods: u8, caps_on: bool) -> Option<char> {
                 '\''
             }
         }
+        // Numeric keypad (NumLock on): digits and operators are typed text.
+        0x60..=0x69 => (b'0' + (vk - 0x60) as u8) as char,
+        0x6A => '*',
+        0x6B => '+',
+        0x6D => '-',
+        0x6E => '.',
+        0x6F => '/',
         _ => return None,
     };
     Some(c)
@@ -1809,6 +2082,44 @@ fn process_foreground_change(state: &mut AppObserverState) {
         let hwnd_val = hwnd.0 as isize;
 
         if hwnd_val == state.last_hwnd {
+            // Same window, new title (Notepad tab, unsaved "*" marker, browser
+            // tab, Word document switch in one frame): keep the shared title
+            // current so input rows name the right document, and report the
+            // rename like a focus change. Checked on every hook event and the
+            // 2 s safety timer.
+            let mut title_buf = [0u16; 512];
+            let len = GetWindowTextW(hwnd, &mut title_buf);
+            let title = if len > 0 {
+                Some(String::from_utf16_lossy(&title_buf[..len as usize]))
+            } else {
+                None
+            };
+            if title.is_some() && title != state.last_title {
+                *state.current_window.lock() = title.clone();
+                let app_name = state.current_app.lock().clone().unwrap_or_default();
+                if state.config.capture_window_focus
+                    && state
+                        .config
+                        .should_capture_target(&app_name, title.as_deref())
+                {
+                    let event = UiEvent {
+                        id: None,
+                        timestamp: Utc::now(),
+                        relative_ms: state.start.elapsed().as_millis() as u64,
+                        data: EventData::WindowFocus {
+                            app: app_name,
+                            title: title.clone(),
+                        },
+                        app_name: None,
+                        window_title: None,
+                        browser_url: None,
+                        element: None,
+                        frame_id: None,
+                    };
+                    let _ = state.tx.try_send(event);
+                }
+                state.last_title = title;
+            }
             return;
         }
 
@@ -1972,8 +2283,10 @@ fn run_app_observer(
             WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         );
 
-        // Safety-net timer: re-check foreground every 2s in case a hook event was missed
-        SetTimer(HWND::default(), APP_OBSERVER_TIMER_ID, 2000, None);
+        // Safety-net timer: re-check foreground (and same-window title changes)
+        // every second. With a NULL hwnd, SetTimer ignores the requested id and
+        // returns its own, so match WM_TIMER against the returned id.
+        let observer_timer = SetTimer(HWND::default(), APP_OBSERVER_TIMER_ID, 1000, None);
 
         // Process initial foreground window
         APP_OBSERVER_STATE.with(|state| {
@@ -1991,7 +2304,9 @@ fn run_app_observer(
             }
 
             // Handle timer messages as a safety-net foreground check
-            if msg.message == WM_TIMER && msg.wParam.0 == APP_OBSERVER_TIMER_ID {
+            if msg.message == WM_TIMER
+                && (msg.wParam.0 == observer_timer || msg.wParam.0 == APP_OBSERVER_TIMER_ID)
+            {
                 APP_OBSERVER_STATE.with(|state| {
                     if let Ok(mut guard) = state.try_borrow_mut() {
                         if let Some(ref mut s) = *guard {
@@ -2339,6 +2654,21 @@ mod tests {
             } else {
                 Some(std::time::Instant::now())
             },
+            text_app: if text.is_empty() {
+                None
+            } else {
+                Some("test".into())
+            },
+            text_window: if text.is_empty() {
+                None
+            } else {
+                Some("test window".into())
+            },
+            text_last_ts: None,
+            text_password: false,
+            text_password_checked: None,
+            password_check: Box::new(|_, _| false),
+            fresh_titles: false,
             scroll_aggregator: None,
             pending_clipboard: Vec::new(),
             last_drops_seen: 0,
@@ -2721,4 +3051,132 @@ mod tests {
         assert_eq!(vk_to_char(0x2E, 0, false), None); // Delete
         assert_eq!(vk_to_char(0x25, 0, false), None); // Left arrow
     }
+
+    fn drain(rx: &crossbeam_channel::Receiver<UiEvent>) -> Vec<UiEvent> {
+        let mut v = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            v.push(e);
+        }
+        v
+    }
+
+    #[test]
+    fn test_text_row_carries_target_and_splits_on_window_change() {
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let mut worker = make_test_worker(tx, "");
+        *worker.current_window.lock() = Some("Brief.docx - Word".into());
+        worker.process_raw(key_down(0x41, 0)); // a
+        worker.process_raw(key_down(0x42, 0)); // b
+        *worker.current_window.lock() = Some("RE: Smith - Message".into());
+        worker.process_raw(key_down(0x43, 0)); // c (another document)
+        flush_text_buffer(&mut worker);
+        let ev = drain(&rx);
+        assert_eq!(ev.len(), 2);
+        assert!(matches!(ev[0].data, EventData::Text { ref content, .. } if content == "ab"));
+        assert_eq!(ev[0].window_title.as_deref(), Some("Brief.docx - Word"));
+        assert_eq!(ev[0].app_name.as_deref(), Some("test"));
+        assert!(matches!(ev[1].data, EventData::Text { ref content, .. } if content == "c"));
+        assert_eq!(ev[1].window_title.as_deref(), Some("RE: Smith - Message"));
+    }
+
+    #[test]
+    fn test_bare_modifiers_are_not_rows() {
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let mut worker = make_test_worker(tx, "");
+        worker.config.capture_keystrokes = true;
+        for vk in [0x10u16, 0xA0, 0xA1, 0x11, 0xA2, 0x12, 0x5B, 0x14] {
+            worker.process_raw(key_down(vk, 0x01));
+        }
+        assert!(drain(&rx).is_empty());
+        assert!(worker.text_buf.is_empty());
+    }
+
+    #[test]
+    fn test_shortcut_flushes_burst_first() {
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let mut worker = make_test_worker(tx, "");
+        worker.config.capture_keystrokes = true;
+        worker.process_raw(key_down(0x48, 0)); // h
+        worker.process_raw(key_down(0x49, 0)); // i
+        worker.process_raw(key_down(0x53, 0x02)); // Ctrl+S
+        let ev = drain(&rx);
+        assert_eq!(ev.len(), 2);
+        assert!(matches!(ev[0].data, EventData::Text { ref content, .. } if content == "hi"));
+        assert!(matches!(ev[1].data, EventData::Key { key_code: 0x53, modifiers: 0x02 }));
+    }
+
+    #[test]
+    fn test_alt_combo_is_a_command_not_text() {
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let mut worker = make_test_worker(tx, "");
+        worker.config.capture_keystrokes = true;
+        worker.process_raw(key_down(0x46, 0x04)); // Alt+F
+        assert!(worker.text_buf.is_empty());
+        let ev = drain(&rx);
+        assert!(matches!(ev[0].data, EventData::Key { key_code: 0x46, modifiers: 0x04 }));
+    }
+
+    #[test]
+    fn test_enter_and_tab_are_named_keys_and_text() {
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let mut worker = make_test_worker(tx, "");
+        worker.config.capture_keystrokes = true;
+        worker.process_raw(key_down(0x41, 0)); // a
+        worker.process_raw(key_down(0x0D, 0)); // Enter
+        worker.process_raw(key_down(0x42, 0)); // b
+        assert_eq!(worker.text_buf, "a\nb");
+        worker.process_raw(key_down(0x09, 0)); // Tab ends the burst
+        let ev = drain(&rx);
+        assert!(matches!(ev[0].data, EventData::Key { key_code: 0x0D, .. }));
+        assert!(matches!(ev[1].data, EventData::Key { key_code: 0x09, .. }));
+        assert!(matches!(ev[2].data, EventData::Text { ref content, .. } if content == "a\nb\t"));
+        assert!(worker.text_buf.is_empty());
+    }
+
+    #[test]
+    fn test_backspace_after_flush_is_a_key_row() {
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let mut worker = make_test_worker(tx, "");
+        worker.config.capture_keystrokes = true;
+        worker.process_raw(key_down(0x08, 0));
+        let ev = drain(&rx);
+        assert_eq!(ev.len(), 1);
+        assert!(matches!(ev[0].data, EventData::Key { key_code: 0x08, .. }));
+    }
+
+    #[test]
+    fn test_delete_is_a_key_row() {
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let mut worker = make_test_worker(tx, "");
+        worker.config.capture_keystrokes = true;
+        worker.process_raw(key_down(0x2E, 0));
+        let ev = drain(&rx);
+        assert!(matches!(ev[0].data, EventData::Key { key_code: 0x2E, .. }));
+    }
+
+    #[test]
+    fn test_password_field_burst_is_dropped() {
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let mut worker = make_test_worker(tx, "");
+        worker.password_check = Box::new(|_, _| true);
+        worker.process_raw(key_down(0x53, 0)); // s
+        worker.process_raw(key_down(0x33, 0)); // 3
+        flush_text_buffer(&mut worker);
+        assert!(drain(&rx).is_empty());
+        // The next burst in a normal field is kept.
+        worker.password_check = Box::new(|_, _| false);
+        worker.process_raw(key_down(0x4F, 0)); // o
+        worker.process_raw(key_down(0x4B, 0)); // k
+        flush_text_buffer(&mut worker);
+        let ev = drain(&rx);
+        assert!(matches!(ev[0].data, EventData::Text { ref content, .. } if content == "ok"));
+    }
+
+    #[test]
+    fn test_numpad_digits_are_text() {
+        assert_eq!(vk_to_char(0x60, 0, false), Some('0'));
+        assert_eq!(vk_to_char(0x69, 0, false), Some('9'));
+        assert_eq!(vk_to_char(0x6E, 0, false), Some('.'));
+    }
 }
+
