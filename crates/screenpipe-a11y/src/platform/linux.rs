@@ -687,6 +687,7 @@ fn monitor_keyboards(
                                 data: EventData::Key {
                                     key_code: code,
                                     modifiers: mods.0,
+                                    key: None,
                                 },
                                 app_name,
                                 window_title,
@@ -708,6 +709,7 @@ fn monitor_keyboards(
                                 data: EventData::Key {
                                     key_code: code,
                                     modifiers: mods.0,
+                                    key: None,
                                 },
                                 app_name,
                                 window_title,
@@ -725,6 +727,7 @@ fn monitor_keyboards(
                             data: EventData::Key {
                                 key_code: code,
                                 modifiers: mods.0,
+                                key: None,
                             },
                             app_name,
                             window_title,

@@ -1029,11 +1029,77 @@ impl InputWorker {
             data: EventData::Key {
                 key_code: vk_code,
                 modifiers: mods,
+                key: None,
             },
             app_name,
             window_title,
             browser_url: None,
             element: None,
+            frame_id: None,
+        };
+        let _ = self.tx.try_send(event);
+    }
+
+    /// Whether the focused element (last UIA focus snapshot) is a password
+    /// field: UIA IsPassword (surfaced as role "PasswordBox" by
+    /// `element_to_context`) or the shared role/name heuristic.
+    fn focused_is_password(&self) -> bool {
+        let fe = self.focused_element.lock();
+        match fe.as_ref() {
+            Some(ctx) => self
+                .config
+                .is_password_field(Some(ctx.role.as_str()), ctx.name.as_deref()),
+            None => false,
+        }
+    }
+
+    /// One `ui_events` key row per plain key press (printable character,
+    /// Space, Enter, Backspace, Tab), with the hook's own timestamp. Emitted
+    /// IN ADDITION to the aggregated text row, which is unchanged. The key
+    /// name/character rides in `EventData::Key::key` (→ `text_content`), which
+    /// is how readers tell these rows from shortcut / special-key rows.
+    /// Password field: printable keys keep only the key class ("[char]",
+    /// virtual key 0) and the row carries a "PasswordBox" element so readers
+    /// apply their password guard.
+    #[allow(clippy::too_many_arguments)]
+    fn emit_plain_key_event(
+        &self,
+        vk_code: u16,
+        mods: u8,
+        c: char,
+        timestamp: chrono::DateTime<Utc>,
+        relative_ms: u64,
+        app_name: Option<String>,
+        window_title: Option<String>,
+    ) {
+        let password = self.focused_is_password();
+        let (key_code, key) = plain_key_identity(vk_code, c, password);
+        let element = if password {
+            Some(ElementContext {
+                role: "PasswordBox".to_string(),
+                name: Some("[password field]".to_string()),
+                value: None,
+                description: None,
+                automation_id: None,
+                bounds: None,
+                ancestors: None,
+            })
+        } else {
+            None
+        };
+        let event = UiEvent {
+            id: None,
+            timestamp,
+            relative_ms,
+            data: EventData::Key {
+                key_code,
+                modifiers: mods,
+                key: Some(key),
+            },
+            app_name,
+            window_title,
+            browser_url: None,
+            element,
             frame_id: None,
         };
         let _ = self.tx.try_send(event);
@@ -1102,6 +1168,19 @@ impl InputWorker {
                             self.text_buf.push(c);
                         }
                         self.last_text_time = Some(Instant::now());
+                        // Plus one key row per press (own timestamp); the
+                        // text aggregation above is unchanged.
+                        if self.config.capture_keystrokes {
+                            self.emit_plain_key_event(
+                                vk_code,
+                                mods,
+                                c,
+                                timestamp,
+                                relative_ms,
+                                app_name,
+                                window_title,
+                            );
+                        }
                     } else if self.config.capture_keystrokes {
                         // Unknown key, record as key event
                         self.emit_key_event(
@@ -1603,6 +1682,20 @@ fn get_modifier_state() -> u8 {
 /// Map a virtual-key code to a character. Pure function: `caps_on` is the
 /// CapsLock toggle state snapshotted in the hook callback (`GetKeyState` is
 /// thread-queue synchronized, so reading it on the worker would be stale).
+/// Key-row identity for a plain key press: (virtual key, name). Named keys:
+/// "Space", "Enter", "Backspace", "Tab"; printable keys: the character typed.
+/// In a password field printable keys become (0, "[char]") — the class only.
+pub(crate) fn plain_key_identity(vk: u16, c: char, password: bool) -> (u16, String) {
+    match c {
+        ' ' => (vk, "Space".to_string()),
+        '\n' => (vk, "Enter".to_string()),
+        '\x08' => (vk, "Backspace".to_string()),
+        '\t' => (vk, "Tab".to_string()),
+        _ if password => (0, "[char]".to_string()),
+        _ => (vk, c.to_string()),
+    }
+}
+
 fn vk_to_char(vk: u16, mods: u8, caps_on: bool) -> Option<char> {
     let shift = mods & 0x01 != 0 || caps_on;
 
@@ -2407,6 +2500,104 @@ mod tests {
         }
     }
 
+    fn plain_keys(
+        rx: &crossbeam_channel::Receiver<UiEvent>,
+    ) -> Vec<(u16, u8, Option<String>, bool)> {
+        let mut out = Vec::new();
+        while let Ok(e) = rx.try_recv() {
+            if let EventData::Key {
+                key_code,
+                modifiers,
+                key,
+            } = e.data
+            {
+                let pw = e
+                    .element
+                    .as_ref()
+                    .map(|el| el.role == "PasswordBox")
+                    .unwrap_or(false);
+                out.push((key_code, modifiers, key, pw));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn test_plain_keys_emit_one_key_row_each_and_keep_text_aggregation() {
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let mut worker = make_test_worker(tx, "");
+        worker.config.capture_keystrokes = true;
+
+        worker.process_raw(key_down(0x48, 0x01)); // H (Shift)
+        worker.process_raw(key_down(0x49, 0)); // i
+        worker.process_raw(key_down(0x20, 0)); // Space
+        worker.process_raw(key_down(0x31, 0x01)); // !
+        worker.process_raw(key_down(0x08, 0)); // Backspace
+        worker.process_raw(key_down(0x09, 0)); // Tab
+        worker.process_raw(key_down(0x0D, 0)); // Enter
+        worker.process_raw(key_down(0x2E, 0)); // Delete (special key row, unchanged)
+        worker.process_raw(key_down(0x25, 0)); // ArrowLeft (special key row, unchanged)
+
+        // Text aggregation unchanged.
+        assert_eq!(worker.text_buf, "Hi \t\n");
+        let keys = plain_keys(&rx);
+        assert_eq!(
+            keys,
+            vec![
+                (0x48, 0x01, Some("H".to_string()), false),
+                (0x49, 0, Some("i".to_string()), false),
+                (0x20, 0, Some("Space".to_string()), false),
+                (0x31, 0x01, Some("!".to_string()), false),
+                (0x08, 0, Some("Backspace".to_string()), false),
+                (0x09, 0, Some("Tab".to_string()), false),
+                (0x0D, 0, Some("Enter".to_string()), false),
+                (0x2E, 0, None, false),
+                (0x25, 0, None, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_plain_keys_in_password_field_keep_class_only() {
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let mut worker = make_test_worker(tx, "");
+        worker.config.capture_keystrokes = true;
+        *worker.focused_element.lock() = Some(ElementContext {
+            role: "PasswordBox".into(),
+            name: Some("Password".into()),
+            value: None,
+            description: None,
+            automation_id: None,
+            bounds: None,
+            ancestors: None,
+        });
+
+        worker.process_raw(key_down(0x41, 0)); // a
+        worker.process_raw(key_down(0x31, 0)); // 1
+        worker.process_raw(key_down(0x08, 0)); // Backspace
+        worker.process_raw(key_down(0x0D, 0)); // Enter
+        let keys = plain_keys(&rx);
+        assert_eq!(
+            keys,
+            vec![
+                (0, 0, Some("[char]".to_string()), true),
+                (0, 0, Some("[char]".to_string()), true),
+                (0x08, 0, Some("Backspace".to_string()), true),
+                (0x0D, 0, Some("Enter".to_string()), true),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_plain_keys_off_without_capture_keystrokes() {
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let mut worker = make_test_worker(tx, "");
+        worker.config.capture_keystrokes = false;
+        worker.process_raw(key_down(0x48, 0));
+        assert_eq!(worker.text_buf, "h");
+        assert!(rx.try_recv().is_err());
+    }
+
     #[test]
     fn test_keydown_in_excluded_app_is_dropped() {
         let (tx, rx) = crossbeam_channel::bounded(64);
@@ -2474,7 +2665,9 @@ mod tests {
             EventData::Key {
                 key_code,
                 modifiers,
+                key,
             } => {
+                assert_eq!(key, None);
                 assert_eq!(key_code, 0x4B);
                 assert_eq!(modifiers, 0x02);
             }
