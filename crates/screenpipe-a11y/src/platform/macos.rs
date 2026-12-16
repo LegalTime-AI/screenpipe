@@ -577,6 +577,9 @@ struct ContextCaptureRequest {
     app_name: Option<String>,
     window_title: Option<String>,
     start: Instant,
+    /// The raw click's own timestamp. The enrichment row reuses it so the
+    /// recorder can merge it into that click (same as Windows).
+    click_ts: chrono::DateTime<Utc>,
     tx: Sender<UiEvent>,
 }
 
@@ -865,7 +868,7 @@ fn run_event_tap(
                 {
                     let ctx_event = UiEvent {
                         id: None,
-                        timestamp: Utc::now(),
+                        timestamp: req.click_ts,
                         relative_ms: req.start.elapsed().as_millis() as u64,
                         data: EventData::Click {
                             x: req.x as i32,
@@ -1157,6 +1160,7 @@ extern "C" fn tap_callback(
                     app_name: app_name.clone(),
                     window_title: window_title.clone(),
                     start: state.start,
+                    click_ts: timestamp,
                     tx: state.tx.clone(),
                 });
             }
@@ -1713,11 +1717,102 @@ fn role_string(elem: &ax::UiElement) -> Option<String> {
 
 /// Best-effort label for an element: title, then value, then description.
 fn element_label(elem: &ax::UiElement) -> Option<String> {
-    get_string_attr(elem, ax::attr::title())
-        .or_else(|| get_string_attr(elem, ax::attr::value()))
-        .or_else(|| get_string_attr(elem, ax::attr::desc()))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    get_label_attr(elem, ax::attr::title())
+        .or_else(|| get_label_attr(elem, ax::attr::value()))
+        .or_else(|| get_label_attr(elem, ax::attr::desc()))
+}
+
+/// Trimmed, non-empty label text. AX (Chromium web content especially)
+/// returns `Some("")` for an unset AXTitle, which used to end the fallback
+/// chain before AXDescription / descendants were tried.
+fn non_empty_label(s: Option<String>) -> Option<String> {
+    s.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn get_label_attr(elem: &ax::UiElement, attr: &ax::Attr) -> Option<String> {
+    non_empty_label(get_string_attr(elem, attr))
+}
+
+/// Controls a click is "on" when the hit-test lands on their inner text/icon.
+fn is_actionable_role(role: &str) -> bool {
+    matches!(
+        role,
+        "AXButton"
+            | "AXLink"
+            | "AXMenuItem"
+            | "AXMenuButton"
+            | "AXCheckBox"
+            | "AXRadioButton"
+            | "AXPopUpButton"
+            | "AXTab"
+    )
+}
+
+/// Hit-test roles that are usually the label/icon *inside* a control.
+fn climbs_to_actionable(role: &str) -> bool {
+    matches!(role, "AXStaticText" | "AXImage")
+}
+
+/// Walk at most `max_hops` parents (starting at `first`) and return the
+/// nearest node whose role is actionable, with that role. Generic over the
+/// node type so it is testable without a live AX session.
+fn nearest_actionable_ancestor<T>(
+    first: Option<T>,
+    max_hops: usize,
+    mut role_of: impl FnMut(&T) -> Option<String>,
+    mut parent_of: impl FnMut(&T) -> Option<T>,
+) -> Option<(T, String)> {
+    let mut cur = first;
+    for _ in 0..max_hops {
+        let node = cur?;
+        let role = role_of(&node)?;
+        if is_actionable_role(&role) {
+            return Some((node, role));
+        }
+        cur = parent_of(&node);
+    }
+    None
+}
+
+fn ax_parent(elem: &ax::UiElement) -> Option<Retained<cf::Type>> {
+    let parent_attr_name = cf::String::from_str("AXParent");
+    elem.attr_value(ax::Attr::with_string(&parent_attr_name))
+        .ok()
+        .filter(|p| p.get_type_id() == ax::UiElement::type_id())
+}
+
+fn as_ui_element(node: &Retained<cf::Type>) -> &ax::UiElement {
+    // Checked by `ax_parent`'s type-id filter.
+    unsafe { std::mem::transmute(&**node) }
+}
+
+/// Height of the menu-bar strip at the top of each display, in points.
+const MENU_BAR_HEIGHT: f64 = 30.0;
+
+/// Whether a global point lies in the menu-bar strip of the display that
+/// contains it. `displays` are `(x, y, width, height)` in global points.
+/// Displays above the main one have negative y, so a global `y < 30` check
+/// rejected every click on them. Falls back to that global check only when
+/// no display contains the point.
+fn in_menu_bar(x: f64, y: f64, displays: &[(f64, f64, f64, f64)]) -> bool {
+    displays
+        .iter()
+        .find(|(dx, dy, dw, dh)| x >= *dx && x < dx + dw && y >= *dy && y < dy + dh)
+        .map_or(y < MENU_BAR_HEIGHT, |(_, dy, _, _)| {
+            y - dy < MENU_BAR_HEIGHT
+        })
+}
+
+fn active_display_bounds() -> Vec<(f64, f64, f64, f64)> {
+    use core_graphics::display::CGDisplay;
+    CGDisplay::active_displays()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|id| {
+            let b = CGDisplay::new(id).bounds();
+            (b.origin.x, b.origin.y, b.size.width, b.size.height)
+        })
+        .collect()
 }
 
 /// A hit-test at a click point very often returns a generic, unlabeled container
@@ -1779,9 +1874,10 @@ fn get_element_at_position(
     config: &UiCaptureConfig,
     app_pid: i32,
 ) -> Option<ElementContext> {
-    // Skip menu bar area (top ~30 pixels) to avoid conflicts with tray icon accessibility
+    // Skip menu bar area (top ~30 pixels of the display under the click) to avoid
+    // conflicts with tray icon accessibility.
     // This prevents crashes when clicking tray icons while accessibility capture is active
-    if y < 30.0 {
+    if in_menu_bar(x, y, &active_display_bounds()) {
         return None;
     }
 
@@ -1817,30 +1913,56 @@ fn get_element_at_position(
 
     // Try multiple attributes to get the element name/label
     // Different elements use different attributes for their label
-    let name = get_string_attr(&elem, ax::attr::title())
-        .or_else(|| get_string_attr(&elem, ax::attr::desc()))
+    let name = get_label_attr(&elem, ax::attr::title())
+        .or_else(|| get_label_attr(&elem, ax::attr::desc()))
         .or_else(|| {
             // For buttons and many controls, the value contains the label
             if role.contains("Button") || role.contains("MenuItem") || role.contains("Link") {
-                get_string_attr(&elem, ax::attr::value())
+                get_label_attr(&elem, ax::attr::value())
             } else {
                 None
             }
-        })
-        .or_else(|| {
-            // Try to get the title from role description
-            elem.role_desc().ok().map(|s| s.to_string())
         });
+
+    // A hit on the text or icon inside a button/link: report the control
+    // (<= 3 parent hops). Its label wins; otherwise the inner text is the
+    // visible label.
+    let (role, name, bounds) = if climbs_to_actionable(&role) {
+        let found = nearest_actionable_ancestor(
+            ax_parent(&elem),
+            3,
+            |n| {
+                let e = as_ui_element(n);
+                let _ = e.set_messaging_timeout_secs(0.1);
+                role_string(e)
+            },
+            |n| ax_parent(as_ui_element(n)),
+        );
+        match found {
+            Some((anc, anc_role)) => {
+                let anc = as_ui_element(&anc);
+                let anc_name = element_label(anc)
+                    .or(name)
+                    .or_else(|| get_label_attr(&elem, ax::attr::value()));
+                (anc_role, anc_name, get_element_bounds(anc).or(bounds))
+            }
+            None => (role, name, bounds),
+        }
+    } else {
+        (role, name, bounds)
+    };
 
     // The hit-test commonly lands on an unlabeled generic container (web content
     // returns AXGroup / AXWebArea / AXScrollArea with no title). When there is no
     // usable label, descend to the specific labeled control under the cursor so the
     // recorded action is "click AXButton: Continue" instead of "click AXGroup".
-    let (role, name, bounds) = if name.as_deref().map(str::trim).unwrap_or("").is_empty() {
+    let (role, name, bounds) = if name.is_none() {
         let mut budget: u32 = 96;
         match find_labeled_descendant_at(&elem, x, y, 5, &mut budget) {
             Some((r, n, b)) => (r, Some(n), b.or(bounds)),
-            None => (role, name, bounds),
+            // Role description ("button", "group") is the last resort, after
+            // the descendant search, so it no longer blocks that search.
+            None => (role, elem.role_desc().ok().map(|s| s.to_string()), bounds),
         }
     } else {
         (role, name, bounds)
@@ -3055,5 +3177,95 @@ mod tests {
             Some("AB"),
             "post-stop threads wrote into text_buf despite stop flag"
         );
+    }
+
+    // Laptop panel 1512x982 at the origin, two 1920x1080 monitors above it
+    // (the layout from the field report).
+    const LAYOUT: &[(f64, f64, f64, f64)] = &[
+        (0.0, 0.0, 1512.0, 982.0),
+        (-1920.0, -1080.0, 1920.0, 1080.0),
+        (0.0, -1080.0, 1920.0, 1080.0),
+    ];
+
+    #[test]
+    fn menu_bar_guard_is_per_display() {
+        // Main display menu bar still skipped.
+        assert!(in_menu_bar(500.0, 10.0, LAYOUT));
+        // Body of a display above the main one: negative y, NOT menu bar.
+        assert!(!in_menu_bar(800.0, -500.0, LAYOUT));
+        assert!(!in_menu_bar(-800.0, -20.0, LAYOUT));
+        // Top strip of the displays above the main one IS their menu bar.
+        assert!(in_menu_bar(800.0, -1075.0, LAYOUT));
+        assert!(in_menu_bar(-1000.0, -1060.0, LAYOUT));
+        // Main display body.
+        assert!(!in_menu_bar(500.0, 400.0, LAYOUT));
+        // Display edge belongs to the display below/right (half-open bounds).
+        assert!(in_menu_bar(100.0, 0.0, LAYOUT));
+    }
+
+    #[test]
+    fn menu_bar_guard_falls_back_to_global_without_layout() {
+        assert!(in_menu_bar(100.0, 10.0, &[]));
+        assert!(in_menu_bar(100.0, -10.0, &[]));
+        assert!(!in_menu_bar(100.0, 400.0, &[]));
+    }
+
+    #[test]
+    fn empty_labels_are_none() {
+        assert_eq!(non_empty_label(Some(String::new())), None);
+        assert_eq!(non_empty_label(Some("  \n ".into())), None);
+        assert_eq!(non_empty_label(None), None);
+        assert_eq!(non_empty_label(Some(" Send ".into())), Some("Send".into()));
+        // An empty title must fall through to the description.
+        let title = non_empty_label(Some(String::new()));
+        let desc = non_empty_label(Some("Attach files".into()));
+        assert_eq!(title.or(desc).as_deref(), Some("Attach files"));
+    }
+
+    #[test]
+    fn actionable_roles() {
+        assert!(is_actionable_role("AXButton"));
+        assert!(is_actionable_role("AXLink"));
+        assert!(!is_actionable_role("AXGroup"));
+        assert!(!is_actionable_role("AXStaticText"));
+        assert!(climbs_to_actionable("AXStaticText"));
+        assert!(climbs_to_actionable("AXImage"));
+        assert!(!climbs_to_actionable("AXButton"));
+        assert!(!climbs_to_actionable("AXGroup"));
+    }
+
+    /// Mock tree: index -> (role, parent index).
+    fn climb(tree: &[(&str, Option<usize>)], first: Option<usize>) -> Option<(usize, String)> {
+        nearest_actionable_ancestor(first, 3, |&i| Some(tree[i].0.to_string()), |&i| tree[i].1)
+    }
+
+    #[test]
+    fn climbs_to_nearest_button_within_three_hops() {
+        // 0 StaticText -> 1 Group -> 2 Button -> 3 Group
+        let tree = [
+            ("AXStaticText", Some(1)),
+            ("AXGroup", Some(2)),
+            ("AXButton", Some(3)),
+            ("AXGroup", None),
+        ];
+        // Starting at the hit's parent (1): Button is 2nd hop.
+        assert_eq!(climb(&tree, Some(1)), Some((2, "AXButton".into())));
+    }
+
+    #[test]
+    fn climb_stops_after_three_hops_and_at_root() {
+        // Button is the 4th parent: out of reach.
+        let tree = [
+            ("AXStaticText", Some(1)),
+            ("AXGroup", Some(2)),
+            ("AXGroup", Some(3)),
+            ("AXGroup", Some(4)),
+            ("AXLink", None),
+        ];
+        assert_eq!(climb(&tree, Some(1)), None);
+        assert_eq!(climb(&tree, Some(4)), Some((4, "AXLink".into())));
+        assert_eq!(climb(&tree, None), None);
+        let root_only = [("AXStaticText", None), ("AXGroup", None)];
+        assert_eq!(climb(&root_only, Some(1)), None);
     }
 }

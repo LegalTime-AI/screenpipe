@@ -21,6 +21,10 @@ use crate::frame_linker_actor::{next_correlation_id, LinkerMessage, LinkerSender
 
 const UI_RECORDER_IDLE_RECV_TIMEOUT: Duration = Duration::from_secs(1);
 const UI_RECORDER_MIN_RECV_TIMEOUT: Duration = Duration::from_millis(1);
+/// How long a flush waits for a bare (unnamed) click's AX enrichment, looked
+/// up off the event tap, so it merges into the click row instead of being
+/// written as a second row after the click was already flushed.
+const CLICK_ENRICHMENT_HOLD: Duration = Duration::from_millis(300);
 
 /// A batched UI event plus an optional correlation id. Events that
 /// won't trigger a capture (Move, Idle, filtered-out targets) leave
@@ -34,6 +38,8 @@ const UI_RECORDER_MIN_RECV_TIMEOUT: Duration = Duration::from_millis(1);
 struct EventBatch {
     events: Vec<InsertUiEvent>,
     correlation_ids: Vec<Option<CorrelationId>>,
+    /// Timed flushes wait until then (see [`CLICK_ENRICHMENT_HOLD`]).
+    click_hold_until: Option<Instant>,
 }
 
 impl EventBatch {
@@ -41,11 +47,30 @@ impl EventBatch {
         Self {
             events: Vec::with_capacity(n),
             correlation_ids: Vec::with_capacity(n),
+            click_hold_until: None,
         }
     }
     fn push(&mut self, event: InsertUiEvent, correlation_id: Option<CorrelationId>) {
+        self.push_at(event, correlation_id, Instant::now());
+    }
+    fn push_at(
+        &mut self,
+        event: InsertUiEvent,
+        correlation_id: Option<CorrelationId>,
+        now: Instant,
+    ) {
+        if is_unenriched_click(&event) {
+            self.click_hold_until = Some(now + CLICK_ENRICHMENT_HOLD);
+        }
         self.events.push(event);
         self.correlation_ids.push(correlation_id);
+    }
+
+    /// Time left before a timed flush may write a pending unnamed click.
+    fn click_hold_remaining(&self, now: Instant) -> Option<Duration> {
+        self.click_hold_until
+            .map(|until| until.saturating_duration_since(now))
+            .filter(|d| !d.is_zero())
     }
 
     fn try_merge_click_context(&mut self, event: &InsertUiEvent) -> bool {
@@ -81,6 +106,9 @@ impl EventBatch {
             &mut candidate.element_ancestors,
             event.element_ancestors.clone(),
         );
+        if !self.events.iter().any(is_unenriched_click) {
+            self.click_hold_until = None;
+        }
         true
     }
 
@@ -94,6 +122,7 @@ impl EventBatch {
     fn clear(&mut self) {
         self.events.clear();
         self.correlation_ids.clear();
+        self.click_hold_until = None;
     }
     /// Drop oldest `n` entries from both vecs in lockstep. Used by the
     /// contention-storm guard.
@@ -118,6 +147,15 @@ fn is_click_context_enrichment(event: &InsertUiEvent) -> bool {
             || event.element_automation_id.is_some()
             || event.element_bounds.is_some()
             || event.element_ancestors.is_some())
+}
+
+/// A raw click from the event tap (has a position and a click count) that
+/// carries no element context yet — its enrichment may still be in flight.
+fn is_unenriched_click(event: &InsertUiEvent) -> bool {
+    event.event_type == screenpipe_db::UiEventType::Click
+        && event.x.is_some()
+        && event.click_count.unwrap_or(0) > 0
+        && !is_click_context_enrichment(event)
 }
 
 fn click_context_merge_candidate(candidate: &InsertUiEvent, enrichment: &InsertUiEvent) -> bool {
@@ -947,7 +985,10 @@ pub async fn start_ui_recording(
                     // Timeout - check if we should flush. This path also drives
                     // retries of a retained (previously failed) batch, paced by
                     // the backoff at the end of the block.
-                    if !batch.is_empty() && last_flush.elapsed() >= batch_timeout {
+                    if !batch.is_empty()
+                        && last_flush.elapsed() >= batch_timeout
+                        && batch.click_hold_remaining(Instant::now()).is_none()
+                    {
                         flush_batch(
                             &db,
                             &mut batch,
@@ -1339,9 +1380,9 @@ fn next_ui_event_recv_timeout_at(
     let mut timeout = UI_RECORDER_IDLE_RECV_TIMEOUT;
 
     if !batch.is_empty() {
-        timeout = timeout.min(min_positive_timeout(
-            batch_timeout.saturating_sub(now.saturating_duration_since(last_flush)),
-        ));
+        let flush_due = batch_timeout.saturating_sub(now.saturating_duration_since(last_flush));
+        let flush_due = flush_due.max(batch.click_hold_remaining(now).unwrap_or_default());
+        timeout = timeout.min(min_positive_timeout(flush_due));
     }
 
     if let Some(scroll_timeout) = scroll_burst.time_until_burst_end_at(now) {
@@ -1538,6 +1579,88 @@ mod event_batch_tests {
         assert!(!b.try_merge_click_context(&enriched));
         assert_eq!(b.len(), 1);
         assert!(b.events[0].element_role.is_none());
+    }
+
+    #[test]
+    fn click_after_idle_waits_for_enrichment_then_merges_into_one_row() {
+        // Field bug: after >1 s idle the raw click was flushed ~1 ms after it
+        // arrived, so its AX enrichment became a second, named row.
+        let mut b = EventBatch::with_capacity(4);
+        let scroll = ScrollBurstTracker::new(Duration::from_millis(300));
+        let now = Instant::now();
+        let last_flush = now - Duration::from_secs(5);
+        let raw = click_at(-800, -500); // display above the main one
+        let click_ts = raw.timestamp;
+        b.push_at(raw, Some(1), now);
+
+        // The flush is held instead of firing in 1 ms.
+        let timeout =
+            next_ui_event_recv_timeout_at(&b, last_flush, Duration::from_secs(1), &scroll, now);
+        assert_eq!(timeout, CLICK_ENRICHMENT_HOLD);
+        let later = now + Duration::from_millis(120);
+        assert!(b.click_hold_remaining(later).is_some());
+
+        // Enrichment arrives 120 ms later, stamped with the click's own time.
+        let mut enriched = click_at(-800, -500);
+        enriched.timestamp = click_ts;
+        enriched.click_count = Some(0);
+        enriched.element_role = Some("AXButton".to_string());
+        enriched.element_name = Some("Send".to_string());
+        assert!(b.try_merge_click_context(&enriched));
+        assert_eq!(b.len(), 1);
+        assert_eq!(b.events[0].element_name.as_deref(), Some("Send"));
+        assert_eq!(b.events[0].click_count, Some(1));
+
+        // Nothing left to wait for: flush is due right away.
+        assert!(b.click_hold_remaining(later).is_none());
+        let timeout =
+            next_ui_event_recv_timeout_at(&b, last_flush, Duration::from_secs(1), &scroll, later);
+        assert_eq!(timeout, UI_RECORDER_MIN_RECV_TIMEOUT);
+    }
+
+    #[test]
+    fn click_hold_expires_when_no_enrichment_arrives() {
+        let mut b = EventBatch::with_capacity(1);
+        let scroll = ScrollBurstTracker::new(Duration::from_millis(300));
+        let now = Instant::now();
+        b.push_at(click_at(1, 2), None, now - Duration::from_millis(400));
+        assert!(b.click_hold_remaining(now).is_none());
+        let timeout = next_ui_event_recv_timeout_at(
+            &b,
+            now - Duration::from_secs(5),
+            Duration::from_secs(1),
+            &scroll,
+            now,
+        );
+        assert_eq!(timeout, UI_RECORDER_MIN_RECV_TIMEOUT);
+    }
+
+    #[test]
+    fn already_named_click_is_not_held() {
+        let mut b = EventBatch::with_capacity(1);
+        let mut raw = click_at(1, 2);
+        raw.element_role = Some("Button".to_string());
+        b.push(raw, None);
+        assert!(b.click_hold_remaining(Instant::now()).is_none());
+        b.push(evt(), None); // non-tap click without position
+        assert!(b.click_hold_remaining(Instant::now()).is_none());
+    }
+
+    #[test]
+    fn hold_survives_merge_while_another_click_is_unnamed() {
+        let mut b = EventBatch::with_capacity(4);
+        let now = Instant::now();
+        let first = click_at(1, 1);
+        let first_ts = first.timestamp;
+        b.push_at(first, None, now);
+        b.push_at(click_at(5, 5), None, now);
+        let mut enriched = click_at(1, 1);
+        enriched.timestamp = first_ts;
+        enriched.element_role = Some("AXLink".to_string());
+        assert!(b.try_merge_click_context(&enriched));
+        assert!(b.click_hold_remaining(now).is_some());
+        b.clear();
+        assert!(b.click_hold_remaining(now).is_none());
     }
 
     #[test]
