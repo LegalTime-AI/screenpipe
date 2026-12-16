@@ -13,10 +13,17 @@
 //!
 //! A burst ends when (a) no tick arrives for [`ScrollBuffer::gap_timeout_ms`],
 //! (b) it has lasted [`ScrollBuffer::max_burst_ms`] (so an endless momentum
-//! scroll still produces periodic rows), or (c) the target pid or foreground
+//! scroll still produces periodic rows), (c) the target pid or foreground
 //! app/window changes mid-burst (a gesture never spans two apps in the
 //! recorded data — macOS delivers scroll to the window under the cursor, so
-//! the pid is part of the burst identity).
+//! the pid is part of the burst identity), or (d) the scroll direction flips
+//! on either axis (so "down then back up" is two rows, never one row whose
+//! deltas net out to zero and hide the real movement).
+//!
+//! Only CONTINUOUS (trackpad / Magic Mouse / momentum) ticks coalesce.
+//! Discrete wheel notches (`kCGScrollWheelEventIsContinuous == 0`) are already
+//! one user action each, so [`ScrollBuffer::push_discrete`] closes any open
+//! burst and returns the notch as its own row with its own timestamp/delta.
 //!
 //! Platform-agnostic and pure so the logic is unit-testable on every OS.
 
@@ -64,6 +71,10 @@ struct Burst {
     /// up) — the emit gate uses these, never the signed sums.
     abs_x: u64,
     abs_y: u64,
+    /// Direction (-1 / 0 / +1) of the burst on each axis, set by the first
+    /// non-zero tick. A tick moving the other way starts a new burst.
+    dir_x: i8,
+    dir_y: i8,
     timestamp: DateTime<Utc>,
     relative_ms: u64,
     app_name: Option<String>,
@@ -88,10 +99,10 @@ impl ScrollBuffer {
         }
     }
 
-    /// Add one raw tick. Returns a finished burst when this tick starts a NEW
-    /// gesture because the target pid / app / window changed or the previous
-    /// burst aged out — the caller emits that flush, and the tick opens the
-    /// next burst.
+    /// Add one raw CONTINUOUS tick. Returns a finished burst when this tick
+    /// starts a NEW gesture because the target pid / app / window changed, the
+    /// direction flipped, or the previous burst aged out — the caller emits
+    /// that flush, and the tick opens the next burst.
     #[allow(clippy::too_many_arguments)]
     pub fn push(
         &mut self,
@@ -113,7 +124,9 @@ impl ScrollBuffer {
                     || b.window_title != window_title
                     || now.duration_since(b.last_tick).as_millis() as u64
                         >= self.gap_timeout_ms
-                    || now.duration_since(b.started).as_millis() as u64 >= self.max_burst_ms =>
+                    || now.duration_since(b.started).as_millis() as u64 >= self.max_burst_ms
+                    || reverses(b.dir_x, delta_x)
+                    || reverses(b.dir_y, delta_y) =>
             {
                 self.flush()
             }
@@ -125,6 +138,12 @@ impl ScrollBuffer {
                 b.delta_y += delta_y as i64;
                 b.abs_x += delta_x.unsigned_abs() as u64;
                 b.abs_y += delta_y.unsigned_abs() as u64;
+                if b.dir_x == 0 {
+                    b.dir_x = delta_x.signum() as i8;
+                }
+                if b.dir_y == 0 {
+                    b.dir_y = delta_y.signum() as i8;
+                }
                 b.last_tick = now;
             }
             None => {
@@ -136,6 +155,8 @@ impl ScrollBuffer {
                     delta_y: delta_y as i64,
                     abs_x: delta_x.unsigned_abs() as u64,
                     abs_y: delta_y.unsigned_abs() as u64,
+                    dir_x: delta_x.signum() as i8,
+                    dir_y: delta_y.signum() as i8,
                     timestamp,
                     relative_ms,
                     app_name,
@@ -146,6 +167,37 @@ impl ScrollBuffer {
             }
         }
         flushed
+    }
+
+    /// Add one DISCRETE wheel notch (`kCGScrollWheelEventIsContinuous == 0`).
+    /// A notch is one user action, so it never coalesces: any open
+    /// continuous burst is closed first (returned as `.0`, emit it before the
+    /// notch so rows stay in time order) and the notch itself comes back as
+    /// its own row (`.1`, None only for an all-zero tick).
+    #[allow(clippy::too_many_arguments)]
+    pub fn push_discrete(
+        &mut self,
+        x: i32,
+        y: i32,
+        delta_x: i16,
+        delta_y: i16,
+        timestamp: DateTime<Utc>,
+        relative_ms: u64,
+        app_name: Option<String>,
+        window_title: Option<String>,
+    ) -> (Option<ScrollFlush>, Option<ScrollFlush>) {
+        let open = self.flush();
+        let notch = (delta_x != 0 || delta_y != 0).then_some(ScrollFlush {
+            x,
+            y,
+            delta_x,
+            delta_y,
+            timestamp,
+            relative_ms,
+            app_name,
+            window_title,
+        });
+        (open, notch)
     }
 
     /// True when an open burst has gone quiet (or overlong) and should be
@@ -162,9 +214,8 @@ impl ScrollBuffer {
     }
 
     /// Close the open burst and return it (None when idle or when no tick
-    /// carried any movement). The gate is on MAGNITUDE, not the signed sums —
-    /// a "scroll down, scroll back up" gesture nets to zero but is still a
-    /// real recorded action (its row keeps delta 0/0).
+    /// carried any movement). Bursts split on direction change, so a flushed
+    /// burst's signed sums always reflect its real movement.
     pub fn flush(&mut self) -> Option<ScrollFlush> {
         let b = self.cur.take()?;
         if b.abs_x == 0 && b.abs_y == 0 {
@@ -183,6 +234,11 @@ impl ScrollBuffer {
             window_title: b.window_title,
         })
     }
+}
+
+/// True when a tick of `delta` moves against a burst going `dir` on that axis.
+fn reverses(dir: i8, delta: i16) -> bool {
+    dir != 0 && delta != 0 && delta.signum() as i8 != dir
 }
 
 impl Default for ScrollBuffer {
@@ -286,14 +342,82 @@ mod tests {
     }
 
     #[test]
-    fn zero_net_gesture_still_emits() {
-        // Scroll down then back up: signed sums are 0/0 but the gesture is
-        // real — magnitude gates the emit, so the row survives.
+    fn direction_change_splits_instead_of_netting_to_zero() {
+        // Scroll down then back up: two rows, never one 0/0 row that hides
+        // the real movement (1:1 QA 2026-12-16: 3 down + 3 up became one
+        // zero-delta row).
         let mut buf = ScrollBuffer::new();
         assert!(tick(&mut buf, 0, -25, "Arc").is_none());
-        assert!(tick(&mut buf, 0, 25, "Arc").is_none());
-        let f = buf.flush().expect("zero-net gesture still flushes");
-        assert_eq!((f.delta_x, f.delta_y), (0, 0));
+        assert!(tick(&mut buf, 0, -5, "Arc").is_none());
+        let down = tick(&mut buf, 0, 25, "Arc").expect("reversal closes the down burst");
+        assert_eq!((down.delta_x, down.delta_y), (0, -30));
+        let up = buf.flush().expect("up burst");
+        assert_eq!((up.delta_x, up.delta_y), (0, 25));
+    }
+
+    #[test]
+    fn horizontal_direction_change_splits_too() {
+        let mut buf = ScrollBuffer::new();
+        assert!(tick(&mut buf, 4, 0, "Arc").is_none());
+        // a pure-vertical tick keeps the burst (no x reversal)
+        assert!(tick(&mut buf, 0, -2, "Arc").is_none());
+        let f = tick(&mut buf, -4, 0, "Arc").expect("x reversal splits");
+        assert_eq!((f.delta_x, f.delta_y), (4, -2));
+        assert_eq!(buf.flush().expect("second").delta_x, -4);
+    }
+
+    #[test]
+    fn flushed_burst_never_nets_to_zero() {
+        let mut buf = ScrollBuffer::new();
+        let mut rows = Vec::new();
+        for dy in [-3i16, 3, -3, 3, 3, -3] {
+            rows.extend(tick(&mut buf, 0, dy, "Arc"));
+        }
+        rows.extend(buf.flush());
+        assert_eq!(rows.len(), 5, "3/3 merge, every reversal splits");
+        assert!(rows.iter().all(|r| r.delta_y != 0));
+    }
+
+    #[test]
+    fn discrete_notches_are_one_row_each() {
+        // 6 wheel notches (3 down, 3 up) = 6 rows, each with its own delta,
+        // in order, none coalesced.
+        let mut buf = ScrollBuffer::new();
+        let mut rows = Vec::new();
+        for (i, dy) in [-3i16, -3, -3, 3, 3, 3].into_iter().enumerate() {
+            let (open, notch) =
+                buf.push_discrete(1, 2, 0, dy, Utc::now(), i as u64, None, None);
+            assert!(open.is_none());
+            rows.push(notch.expect("notch row"));
+        }
+        assert_eq!(rows.len(), 6);
+        assert_eq!(
+            rows.iter().map(|r| r.delta_y).collect::<Vec<_>>(),
+            vec![-3, -3, -3, 3, 3, 3]
+        );
+        assert_eq!(
+            rows.iter().map(|r| r.relative_ms).collect::<Vec<_>>(),
+            vec![0, 1, 2, 3, 4, 5]
+        );
+        assert!(!buf.should_flush(), "notches never leave a burst open");
+    }
+
+    #[test]
+    fn discrete_notch_closes_open_continuous_burst_first() {
+        let mut buf = ScrollBuffer::new();
+        assert!(tick(&mut buf, 0, -10, "Arc").is_none());
+        let (open, notch) = buf.push_discrete(5, 6, 0, -1, Utc::now(), 9, None, None);
+        assert_eq!(open.expect("burst closed first").delta_y, -10);
+        let n = notch.expect("notch row");
+        assert_eq!((n.x, n.y, n.delta_y, n.relative_ms), (5, 6, -1, 9));
+        assert!(buf.flush().is_none());
+    }
+
+    #[test]
+    fn zero_discrete_notch_is_dropped() {
+        let mut buf = ScrollBuffer::new();
+        let (open, notch) = buf.push_discrete(0, 0, 0, 0, Utc::now(), 0, None, None);
+        assert!(open.is_none() && notch.is_none());
     }
 
     #[test]
