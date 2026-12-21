@@ -450,6 +450,15 @@ impl EventDrivenCapture {
         self.last_idle_reference = now;
     }
 
+    /// Record that a capture was attempted but nothing was written (content
+    /// dedup skipped it). Re-arms the debounce clock only: the idle clock
+    /// tracks the last *stored* frame, so a stream of deduped soft triggers
+    /// (typing into an app whose accessibility text does not change) cannot
+    /// keep pushing the guaranteed idle capture into the future.
+    pub fn mark_attempted(&mut self) {
+        self.last_capture = Instant::now();
+    }
+
     /// Phase the next idle capture without changing the normal debounce clock.
     pub fn phase_next_idle_capture(&mut self, delay: Duration) {
         let idle_interval = Duration::from_millis(self.effective_idle_capture_interval_ms());
@@ -1433,6 +1442,10 @@ pub async fn event_driven_capture_loop(
                 last_elements_cache.remove(&device_name);
             }
 
+            // Typing keeps the trigger channel busy so `poll_activity` never
+            // yields Idle; honour the idle floor here instead.
+            let trigger = promote_to_idle_if_due(trigger, state.needs_idle_capture());
+
             // Soft-checkpoint coalescing (#4844): KeyPress/TypingPause/
             // Clipboard fire from a raw, unspaced event stream — continuous
             // typing chains dozens of these with no natural spacing. Defer
@@ -1564,7 +1577,11 @@ pub async fn event_driven_capture_loop(
 
                 match capture_result {
                     Ok(Ok(output)) => {
-                        state.mark_captured();
+                        if capture_resets_idle_clock(&trigger, output.result.is_some()) {
+                            state.mark_captured();
+                        } else {
+                            state.mark_attempted();
+                        }
 
                         if consecutive_capture_errors > 0 {
                             info!(
@@ -2241,6 +2258,34 @@ fn is_soft_checkpoint_trigger(trigger: &CaptureTrigger) -> bool {
         trigger,
         CaptureTrigger::TypingPause | CaptureTrigger::KeyPress | CaptureTrigger::Clipboard
     )
+}
+
+/// Triggers whose capture can be dropped by content dedup (so they are not a
+/// guarantee that a frame lands): the soft checkpoints and visual change.
+fn is_dedup_skippable_trigger(trigger: &CaptureTrigger) -> bool {
+    is_soft_checkpoint_trigger(trigger) || matches!(trigger, CaptureTrigger::VisualChange)
+}
+
+/// While the user types, KeyPress/TypingPause triggers arrive continuously, so
+/// `poll_activity` (the only place `Idle` is produced) never runs and the
+/// dedup-exempt idle capture never fires; content dedup (accessibility text
+/// often does not change while typing, e.g. WordPad) then drops every capture.
+/// When the idle interval is due, upgrade a dedup-skippable trigger to `Idle`
+/// so the guaranteed frame is written. Correlation ids are unaffected.
+fn promote_to_idle_if_due(trigger: CaptureTrigger, idle_due: bool) -> CaptureTrigger {
+    if idle_due && is_dedup_skippable_trigger(&trigger) {
+        CaptureTrigger::Idle
+    } else {
+        trigger
+    }
+}
+
+/// Whether a finished capture re-arms the idle clock. A stored frame always
+/// does. A capture that wrote nothing does only if its trigger was not
+/// dedup-skippable (idle/manual/hard triggers returning nothing mean lock
+/// screen, DRM, ignored window: re-arm so we don't retry every poll tick).
+fn capture_resets_idle_clock(trigger: &CaptureTrigger, wrote_frame: bool) -> bool {
+    wrote_frame || !is_dedup_skippable_trigger(trigger)
 }
 
 /// Outcome of checking a soft-checkpoint trigger against its own debounce
@@ -3772,6 +3817,98 @@ mod tests {
 
         state.mark_captured();
         assert!(!state.needs_idle_capture());
+    }
+
+    #[test]
+    fn deduped_attempt_does_not_reset_idle_clock() {
+        let config = EventDrivenCaptureConfig {
+            idle_capture_interval_ms: 100,
+            ..Default::default()
+        };
+        let mut state = EventDrivenCapture::new(config);
+        state.last_idle_reference = Instant::now()
+            .checked_sub(Duration::from_millis(150))
+            .unwrap_or(Instant::now());
+        assert!(state.needs_idle_capture());
+
+        // A deduped soft trigger re-arms debounce but not the idle clock.
+        state.mark_attempted();
+        assert!(!state.can_capture());
+        assert!(state.needs_idle_capture());
+
+        // A stored frame re-arms both.
+        state.mark_captured();
+        assert!(!state.needs_idle_capture());
+    }
+
+    #[test]
+    fn capture_resets_idle_clock_only_for_written_or_non_dedupable() {
+        for t in [
+            CaptureTrigger::KeyPress,
+            CaptureTrigger::TypingPause,
+            CaptureTrigger::Clipboard,
+            CaptureTrigger::VisualChange,
+        ] {
+            assert!(capture_resets_idle_clock(&t, true));
+            assert!(!capture_resets_idle_clock(&t, false), "{:?}", t);
+        }
+        // Idle/Manual returning nothing (lock screen, DRM) must re-arm, or
+        // needs_idle_capture() would fire on every poll tick.
+        assert!(capture_resets_idle_clock(&CaptureTrigger::Idle, false));
+        assert!(capture_resets_idle_clock(&CaptureTrigger::Manual, false));
+    }
+
+    #[test]
+    fn idle_due_promotes_typing_triggers_to_idle() {
+        for t in [
+            CaptureTrigger::KeyPress,
+            CaptureTrigger::TypingPause,
+            CaptureTrigger::VisualChange,
+        ] {
+            assert!(matches!(
+                promote_to_idle_if_due(t.clone(), true),
+                CaptureTrigger::Idle
+            ));
+            assert_eq!(
+                promote_to_idle_if_due(t.clone(), false).as_str(),
+                t.as_str()
+            );
+        }
+        // Hard checkpoints are never deduped, keep their identity.
+        assert_eq!(
+            promote_to_idle_if_due(CaptureTrigger::Manual, true).as_str(),
+            CaptureTrigger::Manual.as_str()
+        );
+    }
+
+    #[test]
+    fn typing_with_unchanging_text_still_writes_every_idle_interval() {
+        // Simulate: soft triggers every tick, content always deduped unless
+        // the trigger is Idle (dedup-exempt). Count frames written.
+        let config = EventDrivenCaptureConfig {
+            idle_capture_interval_ms: 100,
+            ..Default::default()
+        };
+        let mut state = EventDrivenCapture::new(config);
+        let mut written = 0;
+        for _ in 0..8 {
+            std::thread::sleep(Duration::from_millis(40));
+            let trigger =
+                promote_to_idle_if_due(CaptureTrigger::KeyPress, state.needs_idle_capture());
+            let wrote = matches!(trigger, CaptureTrigger::Idle);
+            if capture_resets_idle_clock(&trigger, wrote) {
+                state.mark_captured();
+            } else {
+                state.mark_attempted();
+            }
+            if wrote {
+                written += 1;
+            }
+        }
+        assert!(
+            written >= 2,
+            "idle frames must land while typing, got {written}"
+        );
     }
 
     #[test]
