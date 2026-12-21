@@ -2335,6 +2335,16 @@ fn is_workflow_checkpoint_trigger(trigger: &CaptureTrigger) -> bool {
     is_hard_checkpoint_trigger(trigger) || is_soft_checkpoint_trigger(trigger)
 }
 
+/// The walk-budget throttle (`AppWalkBudget`) may skip a whole capture for an
+/// app whose UIA/AX walk is slow (WordPad: ~300ms, Critical tier = one walk per
+/// 60s). The idle capture is the guaranteed floor, so it must never be skipped
+/// by that throttle: it walks with the tier's reduced node/time limits instead
+/// (bounded cost, at most once per idle interval). Without this, a Critical-tier
+/// app left a 60s+ gap in saved frames even while the user was typing.
+fn bypasses_walk_budget(trigger: &CaptureTrigger) -> bool {
+    bypasses_capture_throttles(trigger) || matches!(trigger, CaptureTrigger::Idle)
+}
+
 fn bypasses_capture_throttles(trigger: &CaptureTrigger) -> bool {
     matches!(
         trigger,
@@ -2494,7 +2504,8 @@ async fn do_capture(
     use screenpipe_a11y::tree::TreeWalkResult;
     if let Some(ref app) = trigger_app {
         let decision = walk_budget.should_walk(app);
-        if !decision.walk && !bypass_capture_throttles {
+        let bypass_walk_budget = bypasses_walk_budget(trigger);
+        if !decision.walk && !bypass_walk_budget {
             debug!(
                 "walk budget: throttling tree walk for {} (tier={:?}) — skipping capture",
                 app, decision.tier
@@ -3817,6 +3828,17 @@ mod tests {
 
         state.mark_captured();
         assert!(!state.needs_idle_capture());
+    }
+
+    #[test]
+    fn idle_bypasses_walk_budget_but_not_other_throttles() {
+        assert!(bypasses_walk_budget(&CaptureTrigger::Idle));
+        assert!(bypasses_walk_budget(&CaptureTrigger::Manual));
+        assert!(!bypasses_walk_budget(&CaptureTrigger::KeyPress));
+        assert!(!bypasses_walk_budget(&CaptureTrigger::TypingPause));
+        assert!(!bypasses_walk_budget(&CaptureTrigger::VisualChange));
+        // Terminal OCR throttle keeps applying to idle.
+        assert!(!bypasses_capture_throttles(&CaptureTrigger::Idle));
     }
 
     #[test]
