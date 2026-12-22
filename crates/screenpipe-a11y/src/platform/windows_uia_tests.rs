@@ -545,6 +545,7 @@ fn test_full_pipeline_with_app() {
             config2,
             start_time,
             last_input_at_ms,
+            Arc::new(windows_uia::FocusSync::default()),
         );
     });
 

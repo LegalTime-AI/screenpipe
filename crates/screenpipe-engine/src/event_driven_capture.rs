@@ -655,6 +655,24 @@ fn idle_phase_delay(
     Duration::from_millis(delay_ms.max(1))
 }
 
+/// Marks the capture loop finished when its future ends or is dropped
+/// (normal exit, `?` return, or task cancellation), so the stall watchdog
+/// stops and a cancelled loop is logged instead of looking like a stall.
+struct LoopDoneGuard {
+    done: std::sync::Arc<AtomicBool>,
+    monitor_id: u32,
+}
+
+impl Drop for LoopDoneGuard {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::Relaxed);
+        info!(
+            "capture loop for monitor {} is no longer running (returned, errored or cancelled)",
+            self.monitor_id
+        );
+    }
+}
+
 /// Main event-driven capture loop for a single monitor.
 ///
 /// This replaces `continuous_capture` for event-driven mode.
@@ -934,7 +952,74 @@ pub async fn event_driven_capture_loop(
     // pausing for battery / lock-screen / DRM reasons.
     let mut was_in_pause_state = false;
 
+    // Stall watchdog (W4): the loop touches `loop_heartbeat` at the top of every
+    // iteration (at least every ~250 ms while healthy, paused iterations
+    // included) and names the await it is about to enter in `loop_stage`.
+    // If the heartbeat goes flat the loop is blocked outside the 15 s capture
+    // timeout (a blocked acquire / lock / channel), which otherwise shows up
+    // only as flat `capture_attempts` and 0% CPU with no log line.
+    let loop_heartbeat = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    ));
+    let loop_stage = std::sync::Arc::new(std::sync::Mutex::new("start"));
+    let loop_done = std::sync::Arc::new(AtomicBool::new(false));
+    let _loop_done_guard = LoopDoneGuard {
+        done: loop_done.clone(),
+        monitor_id,
+    };
+    {
+        let (hb, stage, done) = (loop_heartbeat.clone(), loop_stage.clone(), loop_done.clone());
+        tokio::spawn(async move {
+            let mut warned_for: u64 = 0;
+            loop {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                if done.load(Ordering::Relaxed) {
+                    break;
+                }
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let last = hb.load(Ordering::Relaxed);
+                let age = now.saturating_sub(last);
+                if age >= 20 {
+                    if warned_for != last {
+                        warned_for = last;
+                        let st = stage.lock().map(|g| *g).unwrap_or("unknown");
+                        warn!(
+                            "capture loop stalled for monitor {}: no loop iteration for {}s, blocked at stage '{}' (no timeout covers this await)",
+                            monitor_id, age, st
+                        );
+                    }
+                } else if warned_for != 0 {
+                    info!(
+                        "capture loop resumed for monitor {} after a stall (was blocked at stage '{}')",
+                        monitor_id,
+                        stage.lock().map(|g| *g).unwrap_or("unknown")
+                    );
+                    warned_for = 0;
+                }
+            }
+        });
+    }
+    let set_stage = |name: &'static str| {
+        if let Ok(mut g) = loop_stage.lock() {
+            *g = name;
+        }
+    };
+
     loop {
+        loop_heartbeat.store(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+            Ordering::Relaxed,
+        );
+        set_stage("loop_top");
         if stop_signal.load(Ordering::Relaxed) {
             info!("event-driven capture stopping for monitor {}", monitor_id);
             break;
@@ -1276,6 +1361,7 @@ pub async fn event_driven_capture_loop(
             let mut lagged_force_manual = false;
             let mut closed_now = false;
 
+            set_stage("trigger_recv");
             match tokio::time::timeout(poll_interval, trigger_rx.recv()).await {
                 Ok(Ok(msg)) => drained.push(msg),
                 Ok(Err(broadcast::error::RecvError::Lagged(n))) => {
@@ -1409,6 +1495,7 @@ pub async fn event_driven_capture_loop(
                 cached_excluded_ids = fresh_ids;
             }
             if let Some(ref mut comparer) = frame_comparer {
+                set_stage("visual_check_capture_monitor_image");
                 match capture_monitor_image(&monitor, &cached_excluded_ids).await {
                     Ok((image, _dur)) => {
                         let diff = comparer.compare(&image);
@@ -1552,6 +1639,7 @@ pub async fn event_driven_capture_loop(
                 // if the DB is truly stuck. 15s is generous — normal captures take
                 // 1-3s on debug builds. The semaphore serializes writes so they
                 // don't pile up, but each write still needs time.
+                set_stage("do_capture");
                 let capture_result = capture_with_timeout(
                     CAPTURE_OPERATION_TIMEOUT,
                     do_capture(
