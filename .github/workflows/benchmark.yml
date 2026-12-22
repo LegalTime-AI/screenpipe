@@ -13,6 +13,9 @@ env:
   GIT_LFS_SKIP_SMUDGE: 1
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   apple_ocr_benchmark:
     name: Run Apple OCR benchmark

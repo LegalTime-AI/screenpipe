@@ -10,6 +10,9 @@ env:
   GIT_LFS_SKIP_SMUDGE: 1
   CARGO_TERM_COLOR: always
 
+permissions:
+  contents: read
+
 jobs:
   lint:
     name: Clippy & Format

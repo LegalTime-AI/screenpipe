@@ -34,6 +34,9 @@ concurrency:
 env:
   GIT_LFS_SKIP_SMUDGE: 1
 
+permissions:
+  contents: read
+
 jobs:
   test-frontend:
     name: Vitest + bun:test + typecheck

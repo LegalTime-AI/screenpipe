@@ -23,6 +23,9 @@ concurrency:
   # per-commit group so newer merges do not wait behind stale E2E runs.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
+permissions:
+  contents: read
+
 jobs:
   windows-e2e-test:
     name: Windows E2E Tests

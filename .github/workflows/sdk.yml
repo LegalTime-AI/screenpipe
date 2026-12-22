@@ -30,6 +30,9 @@ env:
   DEBUG: napi:*
   MACOSX_DEPLOYMENT_TARGET: "11.0"
 
+permissions:
+  contents: read
+
 jobs:
   cargo-test:
     name: cargo test ${{ matrix.settings.target }}

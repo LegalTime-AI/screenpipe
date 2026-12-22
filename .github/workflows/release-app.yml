@@ -30,6 +30,9 @@ concurrency:
 env:
   GIT_LFS_SKIP_SMUDGE: 1
 
+permissions:
+  contents: read
+
 jobs:
   check_commit:
     runs-on: ubuntu-latest

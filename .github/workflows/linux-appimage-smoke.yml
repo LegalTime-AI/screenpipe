@@ -27,6 +27,9 @@ env:
   CARGO_INCREMENTAL: "0"
   GIT_LFS_SKIP_SMUDGE: "1"
 
+permissions:
+  contents: read
+
 jobs:
   appimage-smoke:
     name: Build AppImage and smoke on Debian 13

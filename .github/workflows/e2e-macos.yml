@@ -13,6 +13,9 @@ concurrency:
 env:
   GIT_LFS_SKIP_SMUDGE: 1
 
+permissions:
+  contents: read
+
 jobs:
   # ── Tier 1: GitHub hosted runner ──────────────────────────────────────────
   # Build CLI from source, start server, test API + health
