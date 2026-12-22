@@ -1749,8 +1749,11 @@ fn flush_text_buffer(state: &mut InputWorker) {
         event.app_name = state.text_app.take();
         event.window_title = state.text_window.take();
         let _ = state.tx.try_send(event);
-        state.last_text_time = None;
     }
+    // Always clear the deadline, even when there was nothing to send (e.g. Backspace on an empty buffer):
+    // a deadline left set after it passed makes next_wake_timeout() 0 forever, and the input worker
+    // spins a whole core (W2, Windows QA 2026-12-21).
+    state.last_text_time = None;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2757,6 +2760,34 @@ mod tests {
             }
             _ => panic!("expected Text event, got {:?}", event.data),
         }
+    }
+
+    #[test]
+    fn test_flush_empty_buffer_clears_deadline() {
+        // W2: Backspace on an empty buffer sets last_text_time; the flush must clear it or the worker spins.
+        let (tx, rx) = crossbeam_channel::bounded(64);
+        let mut worker = make_test_worker(tx, "");
+        worker.last_text_time = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+        assert_eq!(worker.next_wake_timeout(), std::time::Duration::ZERO);
+        flush_text_buffer(&mut worker);
+        assert!(worker.last_text_time.is_none());
+        assert!(worker.next_wake_timeout() > std::time::Duration::ZERO);
+        assert!(rx.try_recv().is_err()); // nothing to send
+    }
+
+    #[test]
+    fn test_backspace_all_then_flush_due_does_not_spin() {
+        let (tx, _rx) = crossbeam_channel::bounded(64);
+        let mut worker = make_test_worker(tx, "");
+        worker.process_raw(key_down(0x48, 0)); // h
+        worker.process_raw(key_down(0x08, 0)); // backspace
+        worker.process_raw(key_down(0x08, 0)); // backspace on empty buffer
+        assert!(worker.text_buf.is_empty());
+        // Pretend the text timeout has passed, then let the worker flush what is due.
+        worker.last_text_time = Some(std::time::Instant::now() - std::time::Duration::from_secs(60));
+        worker.flush_due();
+        assert!(worker.last_text_time.is_none());
+        assert!(worker.next_wake_timeout() > std::time::Duration::ZERO);
     }
 
     #[test]

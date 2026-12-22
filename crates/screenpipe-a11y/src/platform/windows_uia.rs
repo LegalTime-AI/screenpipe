@@ -2436,6 +2436,7 @@ mod tests {
                 config2,
                 start_time,
                 last_input_at_ms,
+                Arc::new(FocusSync::default()),
             );
         });
 
@@ -2549,6 +2550,7 @@ mod tests {
                 config2,
                 wall_start,
                 last_input_at_ms,
+                Arc::new(FocusSync::default()),
             );
         });
 

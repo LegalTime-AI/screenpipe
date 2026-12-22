@@ -538,7 +538,7 @@ fn setup_logging(
     };
 
     let timer =
-        tracing_subscriber::fmt::time::ChronoLocal::new("%Y-%m-%dT%H:%M:%S%.6fZ".to_string());
+        tracing_subscriber::fmt::time::ChronoUtc::new("%Y-%m-%dT%H:%M:%S%.6fZ".to_string());
 
     let tracing_registry = tracing_subscriber::registry()
         .with(
