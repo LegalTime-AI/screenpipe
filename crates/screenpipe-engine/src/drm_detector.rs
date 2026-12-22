@@ -278,6 +278,10 @@ fn get_drm_url_from_window_title(app: &cidre::ax::UiElement) -> Option<String> {
     use cidre::{ax, cf};
 
     let window_val = app.attr_value(ax::attr::focused_window()).ok()?;
+    // The value comes from another app; only treat it as an AXUIElement if it is one.
+    if window_val.get_type_id() != ax::UiElement::type_id() {
+        return None;
+    }
     let window: &ax::UiElement = unsafe { std::mem::transmute(&*window_val) };
 
     let title_val = window.attr_value(ax::attr::title()).ok()?;
@@ -555,7 +559,10 @@ fn get_browser_url_ax(app: &cidre::ax::UiElement, app_name: &str) -> Option<Stri
 
     // Try to get the focused window
     let window_val = app.attr_value(ax::attr::focused_window()).ok()?;
-    // Safety: focused_window returns an AXUIElement
+    // The value comes from another app; only treat it as an AXUIElement if it is one.
+    if window_val.get_type_id() != ax::UiElement::type_id() {
+        return None;
+    }
     let window: &ax::UiElement = unsafe { std::mem::transmute(&*window_val) };
 
     // Tier 1: AXDocument attribute (works for Safari, Chrome, etc.)

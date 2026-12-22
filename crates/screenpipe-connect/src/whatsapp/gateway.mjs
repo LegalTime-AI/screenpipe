@@ -89,6 +89,18 @@ function contactName(jid) {
 // HTTP server — Pi curls this directly
 const server = createServer(async (req, res) => {
   res.setHeader("Content-Type", "application/json");
+
+  // This API has no auth and is meant for local callers (curl / the engine)
+  // only. Block web pages: browsers always attach Origin to cross-origin
+  // POSTs (a text/plain POST needs no preflight and would otherwise reach
+  // /send), and DNS rebinding arrives with a foreign Host header.
+  const reqHost = String(req.headers.host || "").toLowerCase();
+  const hostOk = [`127.0.0.1:${HTTP_PORT}`, `localhost:${HTTP_PORT}`, `[::1]:${HTTP_PORT}`].includes(reqHost);
+  if (req.headers.origin || !hostOk) {
+    res.writeHead(403);
+    return res.end(JSON.stringify({ error: "forbidden" }));
+  }
+
   const url = parseUrl(req);
   const pathname = url.pathname;
 
