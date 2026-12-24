@@ -2782,6 +2782,17 @@ async fn do_capture(
             trigger,
             lightweight_focused_metadata.as_ref(),
         );
+    // Windows Word / Excel / PowerPoint / Acrobat: the document path must
+    // describe the window this frame is labelled with. The walker's path is
+    // lost when the walk returns NotFound (slow UIA, budget timeout) and can
+    // belong to another window when a focus event overrides the title, so
+    // re-resolve it from the final app/window pair (registry, cached 3 s).
+    let document_path_owned = match app_name_owned.as_deref() {
+        Some(app) if screenpipe_a11y::tree::is_office_document_app(app) => window_name_owned
+            .as_deref()
+            .and_then(|w| screenpipe_a11y::tree::office_document_path(app, w)),
+        _ => document_path_owned,
+    };
 
     // Skip lock screen / screensaver — these waste disk and pollute timeline.
     // Also update the global SCREEN_IS_LOCKED flag so subsequent loop iterations
