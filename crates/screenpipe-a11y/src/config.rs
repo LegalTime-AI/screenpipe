@@ -268,7 +268,12 @@ impl Default for UiCaptureConfig {
                 "Bitwarden".to_string(),
                 "LastPass".to_string(),
                 "Dashlane".to_string(),
-                "KeePassXC".to_string(),
+                "KeePass".to_string(),
+                "KeeperPasswordManager".to_string(),
+                "Keeper Password Manager".to_string(),
+                "NordPass".to_string(),
+                "Proton Pass".to_string(),
+                "ProtonPass".to_string(),
                 "Keychain Access".to_string(),
                 "Credential Manager".to_string(),
             ],
@@ -529,6 +534,9 @@ mod tests {
         let config = UiCaptureConfig::new();
         assert!(!config.should_capture_app("1Password"));
         assert!(!config.should_capture_app("1password 7"));
+        for app in ["KeePass.exe", "KeePassXC.exe", "KeeperPasswordManager.exe", "Keeper Password Manager", "NordPass.exe", "Proton Pass", "ProtonPass.exe"] {
+            assert!(!config.should_capture_app(app), "{app}");
+        }
         assert!(!config.should_capture_app("Bitwarden"));
         assert!(config.should_capture_app("Chrome"));
         assert!(config.should_capture_app("Visual Studio Code"));

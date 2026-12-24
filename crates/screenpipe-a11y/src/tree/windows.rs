@@ -36,7 +36,12 @@ const EXCLUDED_APPS: &[&str] = &[
     "bitwarden",
     "lastpass",
     "dashlane",
-    "keepassxc",
+    "keepass",
+    "keeperpasswordmanager",
+    "keeper password manager",
+    "nordpass",
+    "proton pass",
+    "protonpass",
     "credential manager",
     "logonui",
     // System UI processes that produce noise (lock screen, search, notifications, etc.)
