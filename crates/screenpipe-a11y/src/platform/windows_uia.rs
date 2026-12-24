@@ -115,6 +115,9 @@ pub struct FocusSync {
     pub served: AtomicU64,
     /// UIA thread id (0 = no UIA thread running: requests are not made, nothing waits).
     pub uia_thread_id: AtomicU32,
+    /// The last snapshot could not read the focused element (UIA error): focus is
+    /// unknown, so keys typed meanwhile are written as key class only (fail closed).
+    pub snapshot_failed: AtomicBool,
     /// Browser top-level window -> private (Incognito / InPrivate). Absent = not checked yet.
     pub private_windows: Mutex<HashMap<isize, bool>>,
 }
@@ -1193,7 +1196,8 @@ fn service_focus_sync(
     if !hwnd.is_invalid() {
         classify_private_window(uia, config, hwnd, focus_sync);
     }
-    refresh_focused_element(uia, config, focused_element);
+    let ok = refresh_focused_element(uia, config, focused_element);
+    focus_sync.snapshot_failed.store(!ok, Ordering::Release);
     focus_sync.served.store(want, Ordering::Release);
 }
 
@@ -1248,15 +1252,15 @@ fn refresh_focused_element(
     uia: &UiaContext,
     config: &UiCaptureConfig,
     focused_element: &Arc<Mutex<Option<ElementContext>>>,
-) {
+) -> bool {
     let hwnd = unsafe { GetForegroundWindow() };
     if hwnd.is_invalid() {
-        return;
+        return true;
     }
 
     let (app_name, window_title, _pid) = get_window_info(hwnd);
     if !config.should_capture_target(&app_name, window_title.as_deref()) {
-        return;
+        return true;
     }
 
     // UIA-passive apps: GetFocusedElementBuildCache is a cross-process UIA
@@ -1268,11 +1272,17 @@ fn refresh_focused_element(
             "Skipping focused-element refresh for UIA-passive app '{}'",
             app_name
         );
-        return;
+        return true;
     }
 
-    if let Some(ctx) = uia.get_focused_element() {
-        *focused_element.lock() = Some(ctx);
+    // Returns whether the focused element could be read. On failure the old snapshot
+    // stays (other readers use it) but the key path treats focus as unknown.
+    match uia.get_focused_element() {
+        Some(ctx) => {
+            *focused_element.lock() = Some(ctx);
+            true
+        }
+        None => false,
     }
 }
 
