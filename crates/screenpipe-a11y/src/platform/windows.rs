@@ -1061,6 +1061,12 @@ struct PendingClipboard {
     /// Clipboard sequence number at key-down; for copy/cut the worker waits
     /// for it to change (the copy landing) before reading content.
     seq_at_keydown: Option<u32>,
+    /// Paste only: the focus snapshot to wait for before the content is kept (is the
+    /// target a password field?), as for a typed key (`PendingKey`).
+    epoch: u64,
+    settle_until: Option<Instant>,
+    /// Paste only: content read at key-down time, held until the focus check is done.
+    pasted: Option<String>,
     queued_at: Instant,
 }
 
@@ -1423,6 +1429,18 @@ impl InputWorker {
                         _ => None,
                     };
                     if let Some(operation) = op {
+                        // A paste goes into the focused field: check it like a typed key.
+                        let (epoch, settle_until) = if operation == 'v' {
+                            self.key_focus_requirement(epoch_now)
+                        } else {
+                            (epoch_now, None)
+                        };
+                        // Read a paste now: the clipboard may change while the check runs.
+                        let pasted = if operation == 'v' && self.config.capture_clipboard_content {
+                            get_clipboard_text()
+                        } else {
+                            None
+                        };
                         self.pending_clipboard.push(PendingClipboard {
                             operation,
                             timestamp,
@@ -1431,6 +1449,9 @@ impl InputWorker {
                             window_title,
                             hwnd,
                             seq_at_keydown: clip_seq,
+                            epoch,
+                            settle_until,
+                            pasted,
                             queued_at: Instant::now(),
                         });
                         return;
@@ -1732,6 +1753,16 @@ impl InputWorker {
         let current_seq = clipboard_sequence_number();
         let mut i = 0;
         while i < self.pending_clipboard.len() {
+            if self.pending_clipboard[i].operation == 'v' {
+                match self.paste_check(i, force) {
+                    None => i += 1,
+                    Some(password) => {
+                        let p = self.pending_clipboard.remove(i);
+                        self.emit_clipboard_event(p, password);
+                    }
+                }
+                continue;
+            }
             let due = force || {
                 let p = &self.pending_clipboard[i];
                 clipboard_read_due(
@@ -1743,20 +1774,49 @@ impl InputWorker {
             };
             if due {
                 let p = self.pending_clipboard.remove(i);
-                self.emit_clipboard_event(p);
+                self.emit_clipboard_event(p, false);
             } else {
                 i += 1;
             }
         }
     }
 
-    fn emit_clipboard_event(&self, p: PendingClipboard) {
+    /// Whether the paste at `i` went into a password field; None = still waiting for a
+    /// settled focus snapshot. Same rule as typed keys (`drain_pending_keys`): when no
+    /// verified snapshot arrives in time (or on shutdown) it counts as a password field.
+    fn paste_check(&mut self, i: usize, force: bool) -> Option<bool> {
+        let waited =
+            self.pending_clipboard[i].queued_at.elapsed().as_millis() as u64 >= KEY_FOCUS_WAIT_MS;
+        if let Some(until) = self.pending_clipboard[i].settle_until {
+            if !force && !waited {
+                if Instant::now() < until {
+                    return None;
+                }
+                let epoch = self.request_focus();
+                self.pending_clipboard[i].epoch = epoch;
+                self.pending_clipboard[i].settle_until = None;
+            }
+        }
+        let p = &self.pending_clipboard[i];
+        let verified = p.settle_until.is_none()
+            && self.focus_sync.is_served(p.epoch)
+            && !self.focus_sync.snapshot_failed.load(Ordering::Acquire);
+        if verified {
+            return Some(self.focused_is_password());
+        }
+        (force || waited).then_some(true)
+    }
+
+    /// `password`: pasted into a password field (or the field is not known). The row is
+    /// kept, without content, and marked like a password key row.
+    fn emit_clipboard_event(&self, p: PendingClipboard, password: bool) {
         // Private window (or not known yet for a browser): no clipboard content.
         let private = self.window_private(p.hwnd, p.app_name.as_deref(), p.window_title.as_deref(), false);
         let maybe_private = self.window_private(p.hwnd, p.app_name.as_deref(), p.window_title.as_deref(), true);
         let window_title = Self::tagged_title(p.window_title, private);
-        let content = if self.config.capture_clipboard_content && !maybe_private {
-            get_clipboard_text().map(|c| {
+        let content = if self.config.capture_clipboard_content && !maybe_private && !password {
+            let text = if p.operation == 'v' { p.pasted } else { get_clipboard_text() };
+            text.map(|c| {
                 if self.config.apply_pii_removal {
                     remove_pii(&c)
                 } else {
@@ -1777,7 +1837,15 @@ impl InputWorker {
             app_name: p.app_name,
             window_title,
             browser_url: None,
-            element: None,
+            element: password.then(|| ElementContext {
+                role: "PasswordBox".to_string(),
+                name: Some("[password field]".to_string()),
+                value: None,
+                description: None,
+                automation_id: None,
+                bounds: None,
+                ancestors: None,
+            }),
             frame_id: None,
         };
         let _ = self.tx.try_send(event);
@@ -3220,6 +3288,61 @@ mod tests {
         assert_eq!(worker.text_buf, "u\t");
     }
 
+    /// One paste queued with made-up content; returns (content, marked as password field).
+    fn paste_result(role: &str, served: bool, wait_over: bool) -> Option<(Option<String>, bool)> {
+        let (tx, rx) = crossbeam_channel::bounded(8);
+        let mut worker = make_test_worker(tx, "");
+        worker.config.capture_clipboard_content = true;
+        *worker.focused_element.lock() = Some(ElementContext {
+            role: role.into(),
+            name: None,
+            value: None,
+            description: None,
+            automation_id: None,
+            bounds: None,
+            ancestors: None,
+        });
+        let epoch = worker.focus_sync.current() + 1;
+        worker.focus_sync.served.store(if served { epoch } else { 0 }, Ordering::Release);
+        let age = if wait_over { KEY_FOCUS_WAIT_MS + 1 } else { 0 };
+        worker.pending_clipboard.push(PendingClipboard {
+            operation: 'v',
+            timestamp: Utc::now(),
+            relative_ms: 0,
+            app_name: Some("test".into()),
+            window_title: None,
+            hwnd: 0,
+            seq_at_keydown: None,
+            epoch,
+            settle_until: None,
+            pasted: Some("Zq7KxPaste9Wm".into()),
+            queued_at: Instant::now() - Duration::from_millis(age),
+        });
+        worker.process_pending_clipboard(false);
+        rx.try_recv().ok().map(|e| match e.data {
+            EventData::Clipboard { content, .. } => {
+                (content, e.element.is_some_and(|el| el.role == "PasswordBox"))
+            }
+            other => panic!("unexpected event {other:?}"),
+        })
+    }
+
+    #[test]
+    fn test_paste_into_password_field_keeps_no_content() {
+        assert_eq!(paste_result("PasswordBox", true, false), Some((None, true)));
+    }
+
+    #[test]
+    fn test_ordinary_paste_is_still_saved() {
+        assert_eq!(paste_result("Edit", true, false), Some((Some("Zq7KxPaste9Wm".into()), false)));
+    }
+
+    #[test]
+    fn test_paste_waits_for_focus_then_fails_closed() {
+        assert_eq!(paste_result("Edit", false, false), None);
+        assert_eq!(paste_result("Edit", false, true), Some((None, true)));
+    }
+
     #[test]
     fn test_late_focus_snapshot_fails_closed() {
         // The snapshot never arrives (or the UIA read failed): after the wait the key is
@@ -3478,6 +3601,9 @@ mod tests {
             window_title: None,
             hwnd: 0,
             seq_at_keydown: Some(1),
+            epoch: 0,
+            settle_until: None,
+            pasted: None,
             queued_at: Instant::now(),
         });
         assert!(worker.next_wake_timeout() <= Duration::from_millis(CLIPBOARD_POLL_INTERVAL_MS));

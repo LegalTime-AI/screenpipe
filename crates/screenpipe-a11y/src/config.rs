@@ -534,7 +534,15 @@ mod tests {
         let config = UiCaptureConfig::new();
         assert!(!config.should_capture_app("1Password"));
         assert!(!config.should_capture_app("1password 7"));
-        for app in ["KeePass.exe", "KeePassXC.exe", "KeeperPasswordManager.exe", "Keeper Password Manager", "NordPass.exe", "Proton Pass", "ProtonPass.exe"] {
+        for app in [
+            "KeePass.exe",
+            "KeePassXC.exe",
+            "KeeperPasswordManager.exe",
+            "Keeper Password Manager",
+            "NordPass.exe",
+            "Proton Pass",
+            "ProtonPass.exe",
+        ] {
             assert!(!config.should_capture_app(app), "{app}");
         }
         assert!(!config.should_capture_app("Bitwarden"));
