@@ -25,6 +25,10 @@ mod windows;
 mod windows_lines;
 #[cfg(target_os = "windows")]
 mod windows_doc_text;
+// Compiled on every platform so its parsing/matching unit tests run in
+// Linux/macOS CI too; the registry reader inside is Windows-only.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+mod windows_office_docs;
 
 pub mod cache;
 pub mod enhanced_mode_cache;
@@ -602,6 +606,33 @@ impl std::fmt::Display for SkipReason {
             SkipReason::BlockedUrl => write!(f, "user-configured ignored URL"),
         }
     }
+}
+
+/// Windows `frames.document_path` for Word, Excel, PowerPoint and Acrobat /
+/// Reader: the app's own recent-files list (registry, read passively) matched
+/// to the window title, only on exactly one usable match. `None` for every
+/// other app, on other platforms, and whenever the match is not certain.
+///
+/// Callers that label a frame with an app/window pair different from the
+/// tree snapshot's (focus-event payload, or a NotFound walk filled from the
+/// lightweight foreground query) should call this with the final pair so the
+/// path always describes the window the frame is labelled with.
+pub fn office_document_path(app_name: &str, window_name: &str) -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows_office_docs::resolve_office_doc_path(&app_name.to_lowercase(), window_name)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app_name, window_name);
+        None
+    }
+}
+
+/// True when [`office_document_path`] owns the document path for this app
+/// (Windows Word / Excel / PowerPoint / Acrobat). Always false elsewhere.
+pub fn is_office_document_app(app_name: &str) -> bool {
+    cfg!(target_os = "windows") && windows_office_docs::is_office_doc_app(app_name)
 }
 
 /// Platform-specific tree walker trait.
