@@ -2889,6 +2889,12 @@ fn reap_lingering_process_group(pid: Option<u32>) {
 pub fn kill_process_group(pid: u32) -> Result<()> {
     #[cfg(unix)]
     {
+        // pid may come from a run.pid file inside a pipe dir, which the pipe
+        // itself can write. Refuse values that would make kill(-pgid, ..) hit
+        // everything (0, 1) or wrap negative when cast to i32.
+        if pid <= 1 || pid > i32::MAX as u32 {
+            return Err(anyhow::anyhow!("refusing to signal invalid pid {pid}"));
+        }
         let pgid = pid as i32;
         // Send SIGTERM to the process group
         unsafe {
@@ -3012,7 +3018,9 @@ fn download_portable_git() -> std::result::Result<String, String> {
         .map_err(|e| format!("Failed to create screenpipe data dir: {}", e))?;
 
     // Download to temp file
-    let temp_file = std::env::temp_dir().join(format!(
+    // Keep the installer in the per-user screenpipe dir, not the shared temp
+    // dir, so nothing else can swap it between the hash check and the run.
+    let temp_file = screenpipe_dir.join(format!(
         "PortableGit-{}-64-bit.7z.exe",
         PORTABLE_GIT_VERSION
     ));
@@ -3078,22 +3086,21 @@ fn download_portable_git() -> std::result::Result<String, String> {
                     .unwrap_or_default()
             }
             _ => {
-                warn!("Could not verify SHA256 (certutil failed), proceeding with caution");
-                String::new()
+                // Fail closed: never run a download we could not verify.
+                let _ = std::fs::remove_file(&temp_file);
+                return Err("Could not verify PortableGit SHA256 (certutil failed)".to_string());
             }
         }
     };
 
-    if !digest.is_empty() && digest != PORTABLE_GIT_SHA256 {
+    if digest != PORTABLE_GIT_SHA256 {
         let _ = std::fs::remove_file(&temp_file);
         return Err(format!(
             "SHA256 mismatch: expected {}, got {}. Download may be corrupted.",
             PORTABLE_GIT_SHA256, digest
         ));
     }
-    if !digest.is_empty() {
-        info!("SHA256 verified: {}", digest);
-    }
+    info!("SHA256 verified: {}", digest);
 
     // Extract: PortableGit .7z.exe is a self-extracting archive.
     // Run it with -o<dir> -y to extract silently.

@@ -947,7 +947,8 @@ export async function proxyToVertex(
 		});
 	} catch (error: any) {
 		console.error('proxyToVertex error:', error.message, error.stack);
-		return new Response(JSON.stringify({ error: error.message, stack: error.stack }), {
+		// Stack stays in the server log above; never return it to the caller.
+		return new Response(JSON.stringify({ error: error.message }), {
 			status: 500,
 			headers: { 'Content-Type': 'application/json' },
 		});
