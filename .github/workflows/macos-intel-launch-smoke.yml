@@ -78,6 +78,9 @@ env:
   # this repo sets it explicitly, so match that convention.
   SCREENPIPE_RELEASE_TARGET: x86_64-apple-darwin
 
+permissions:
+  contents: read
+
 jobs:
   launch-smoke:
     name: Launch screenpipe-app on Intel macOS

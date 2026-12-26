@@ -21,6 +21,9 @@ concurrency:
 env:
   GIT_LFS_SKIP_SMUDGE: 1
 
+permissions:
+  contents: read
+
 jobs:
   # ─── Windows x64 ──────────────────────────────────────────────────────────
   release-enterprise-windows:

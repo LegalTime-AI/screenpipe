@@ -16,6 +16,9 @@ concurrency:
 env:
   GIT_LFS_SKIP_SMUDGE: 1
 
+permissions:
+  contents: read
+
 jobs:
   test-windows:
     runs-on: windows-2022
