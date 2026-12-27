@@ -848,7 +848,7 @@ pub async fn start_ui_recording(
             let recv_timeout =
                 next_ui_event_recv_timeout(&batch, last_flush, batch_timeout, &scroll_burst);
 
-            match handle.recv_timeout(recv_timeout) {
+            match wait_off_worker(|| handle.recv_timeout(recv_timeout)) {
                 Some(event) => {
                     let db_event = event.to_db_insert(Some(session_id.clone()));
                     let is_ignored = if ignored_patterns.is_empty() {
@@ -1325,6 +1325,23 @@ impl ScrollBurstTracker {
             self.delay
                 .saturating_sub(now.saturating_duration_since(last)),
         ))
+    }
+}
+
+/// Run a blocking wait without trapping other tasks on this tokio worker.
+///
+/// A trigger sent from this task puts the woken capture loop in the worker's
+/// LIFO slot, which other workers cannot steal from. Blocking the worker right
+/// after that left the capture loop unscheduled ("capture loop stalled ...
+/// blocked at stage 'trigger_recv'") until this task next awaited, for minutes
+/// while there was nothing to flush. `block_in_place` hands the worker's queue,
+/// LIFO slot included, to another thread first. It panics on a current-thread
+/// runtime (some tests), so wait directly there.
+fn wait_off_worker<T>(wait: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(wait),
+        _ => wait(),
     }
 }
 
@@ -2344,5 +2361,60 @@ mod tests {
         assert_eq!(snap.truncation_rate, 0.0);
         assert_eq!(snap.avg_walk_duration_ms, 0);
         assert_eq!(snap.avg_nodes_per_walk, 0);
+    }
+}
+
+#[cfg(test)]
+mod worker_wait_tests {
+    use super::wait_off_worker;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{mpsc, Arc};
+    use std::time::Duration;
+
+    /// Same shape as the recorder and the capture loop: one task sends a
+    /// trigger, then waits for the next input event with nothing to flush.
+    /// The other task must keep running every 100 ms meanwhile.
+    #[test]
+    fn waiting_for_input_does_not_trap_the_capture_loop() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+        let ticks = Arc::new(AtomicU64::new(0));
+        let (trigger_tx, mut trigger_rx) = tokio::sync::broadcast::channel::<u32>(16);
+        let (event_tx, event_rx) = mpsc::channel::<u32>();
+        let loop_ticks = ticks.clone();
+        rt.spawn(async move {
+            loop {
+                loop_ticks.fetch_add(1, Ordering::Relaxed);
+                let _ = tokio::time::timeout(Duration::from_millis(100), trigger_rx.recv()).await;
+            }
+        });
+        rt.spawn(async move {
+            loop {
+                match wait_off_worker(|| event_rx.recv_timeout(Duration::from_millis(500))) {
+                    Ok(v) => {
+                        let _ = trigger_tx.send(v);
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        });
+        std::thread::sleep(Duration::from_millis(500));
+        event_tx.send(1).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let before = ticks.load(Ordering::Relaxed);
+        std::thread::sleep(Duration::from_secs(2));
+        let ran = ticks.load(Ordering::Relaxed) - before;
+        drop(event_tx);
+        rt.shutdown_background();
+        assert!(ran >= 5, "capture loop ran only {ran} times in 2 s");
+    }
+
+    #[tokio::test]
+    async fn waits_directly_on_a_current_thread_runtime() {
+        assert_eq!(wait_off_worker(|| 7), 7);
     }
 }
